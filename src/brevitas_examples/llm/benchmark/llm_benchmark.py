@@ -16,60 +16,35 @@ from brevitas_examples.common.benchmark.utils import EntryPointUtils
 from brevitas_examples.common.benchmark.utils import GridSearchUtils
 from brevitas_examples.llm.llm_args import create_args_parser as create_llm_args_parser
 from brevitas_examples.llm.llm_args import validate as validate_llm_args
+from brevitas_examples.llm.metric_report import LLM_LOG_METRICS
+from brevitas_examples.llm.metric_report import LogMetric
+from brevitas_examples.llm.metric_report import result_keys
 
 
 class LLMEntryPointUtils(EntryPointUtils):
 
     argument_parser: ArgumentParser = create_llm_args_parser()
-    eval_metrics: List[str] = [
-        "float_ppl_train",
-        "quant_ppl_train",
-        "quant_ear_train",
-        "quant_kld_train",
-        "float_ppl_test",
-        "quant_ppl_test",
-        "quant_ear_test",
-        "quant_kld_test"]
+    # Adding a metric only requires extending this tuple. Subclasses can do the
+    # same with `log_metrics = LLMEntryPointUtils.log_metrics + (LogMetric(...),)`.
+    log_metrics: Tuple[LogMetric, ...] = LLM_LOG_METRICS
+    eval_metrics: List[str] = result_keys(log_metrics)
 
-    @staticmethod
-    def parse_log(job_log: str) -> Dict[str, Any]:
-        # Find train and test values in each metric line.
-        float_ppl_line = re.search(
-            r"Float perplexity \((.*?)\): train[:=]\s*(\d+\.\d+), test[:=]\s*(\d+\.\d+)", job_log)
-        float_ppl_train = float(float_ppl_line.group(2)) if float_ppl_line is not None else None
-        float_ppl_test = float(float_ppl_line.group(3)) if float_ppl_line is not None else None
-        quant_ppl_line = re.search(
-            r"Quantized perplexity \((.*?)\): train[:=]\s*(\d+\.\d+), test[:=]\s*(\d+\.\d+)",
-            job_log)
-        quant_ppl_train = float(quant_ppl_line.group(2)) if quant_ppl_line is not None else None
-        quant_ppl_test = float(quant_ppl_line.group(3)) if quant_ppl_line is not None else None
-        quant_ear_line = re.search(
-            r"Quantized expected acceptance rate @ top-\d+ \((.*?)\): "
-            r"train[:=]\s*(\d+\.\d+), test[:=]\s*(\d+\.\d+)",
-            job_log)
-        quant_ear_train = float(quant_ear_line.group(2)) if quant_ear_line is not None else None
-        quant_ear_test = float(quant_ear_line.group(3)) if quant_ear_line is not None else None
-        quant_kld_line = re.search(
-            r"Quantized KL divergence @ top-\d+ \((.*?)\): "
-            r"train[:=]\s*(-?\d+\.\d+), test[:=]\s*(-?\d+\.\d+)",
-            job_log)
-        quant_kld_train = float(quant_kld_line.group(2)) if quant_kld_line is not None else None
-        quant_kld_test = float(quant_kld_line.group(3)) if quant_kld_line is not None else None
+    @classmethod
+    def parse_log(cls, job_log: str) -> Dict[str, Any]:
+        job_log_results: Dict[str, Any] = {}
+        for metric in cls.log_metrics:
+            train_value, train_standard_error, test_value, test_standard_error = metric.parse(
+                job_log)
+            job_log_results[metric.result_name("train")] = train_value
+            job_log_results[metric.std_result_name("train")] = train_standard_error
+            job_log_results[metric.result_name("test")] = test_value
+            job_log_results[metric.std_result_name("test")] = test_standard_error
         # Search for dictionary in log
         few_shot_eval_line = re.findall(r"({.*?})", job_log)
         # Retrieve last dictionary, in case other dictionaries were printed to the log
         few_shot_eval = eval(few_shot_eval_line[-1]) if len(few_shot_eval_line) > 0 else {}
         # Return the results from the log as a dictionary
-        job_log_results = {
-            "float_ppl_train": float_ppl_train,
-            "quant_ppl_train": quant_ppl_train,
-            "quant_ear_train": quant_ear_train,
-            "quant_kld_train": quant_kld_train,
-            "float_ppl_test": float_ppl_test,
-            "quant_ppl_test": quant_ppl_test,
-            "quant_ear_test": quant_ear_test,
-            "quant_kld_test": quant_kld_test,
-            **few_shot_eval,}
+        job_log_results.update(few_shot_eval)
         return job_log_results
 
     @staticmethod
