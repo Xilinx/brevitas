@@ -88,8 +88,7 @@ FLOAT_PPL = LogMetric("float_ppl", "Float perplexity")
 QUANT_PPL = LogMetric("quant_ppl", "Quantized perplexity")
 QUANT_EAR = LogMetric(
     "quant_ear", "Quantized expected acceptance rate", precision=6, reports_top_k=True)
-QUANT_KLD = LogMetric(
-    "quant_kld", "Quantized KL divergence", precision=6, reports_top_k=True)
+QUANT_KLD = LogMetric("quant_kld", "Quantized KL divergence", precision=6, reports_top_k=True)
 
 LLM_LOG_METRICS: Tuple[LogMetric, ...] = (FLOAT_PPL, QUANT_PPL, QUANT_EAR, QUANT_KLD)
 
@@ -97,7 +96,5 @@ LLM_LOG_METRICS: Tuple[LogMetric, ...] = (FLOAT_PPL, QUANT_PPL, QUANT_EAR, QUANT
 def result_keys(metrics: Iterable[LogMetric]) -> List[str]:
     """Return the result dictionary keys contributed by ``metrics``, in order."""
     return [
-        key
-        for split in ("train", "test")
-        for metric in metrics
+        key for split in ("train", "test") for metric in metrics
         for key in (metric.result_name(split), metric.std_result_name(split))]

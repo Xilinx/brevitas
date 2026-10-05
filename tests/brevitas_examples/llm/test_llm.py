@@ -234,15 +234,25 @@ def test_small_models_ppl(caplog, args_and_metrics, main):
     assert_metrics(results, exp_metrics, atol=ATOL_PPL, rtol=RTOL_PPL, strict=False)
     assert 0.0 <= results["quant_ear_test"] <= 1.0
     assert results["quant_kld_test"] is not None
+    # The EAR and KLD standard errors are smaller than the perplexity tolerances.
+    # Check their structure instead of their exact values.
+    for split in ("train", "test"):
+        assert results[f"quant_ear_std_{split}"] is None or \
+            results[f"quant_ear_std_{split}"] >= 0.0
+        assert results[f"quant_kld_std_{split}"] is None or \
+            results[f"quant_kld_std_{split}"] >= 0.0
 
 
 @pytest.mark.llm
 def test_small_model_eval_computes_ppl_and_ear(default_run_args, main):
     results, _ = main(default_run_args)
 
-    assert results["float_ppl_test"] is not None
-    assert results["quant_ppl_test"] is not None
-    assert 0.0 <= results["quant_ear_test"] <= 1.0
+    for split in ("train", "test"):
+        assert results[f"float_ppl_{split}"] is not None
+        assert results[f"quant_ppl_{split}"] is not None
+        assert 0.0 <= results[f"quant_ear_{split}"] <= 1.0
+        assert results[f"float_ppl_std_{split}"] is not None
+        assert results[f"quant_ppl_std_{split}"] is not None
 
 
 @pytest.mark.llm

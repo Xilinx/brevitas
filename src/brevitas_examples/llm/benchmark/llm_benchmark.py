@@ -32,13 +32,11 @@ class LLMEntryPointUtils(EntryPointUtils):
     @classmethod
     def parse_log(cls, job_log: str) -> Dict[str, Any]:
         job_log_results: Dict[str, Any] = {}
-        for metric in cls.log_metrics:
-            train_value, train_standard_error, test_value, test_standard_error = metric.parse(
-                job_log)
-            job_log_results[metric.result_name("train")] = train_value
-            job_log_results[metric.std_result_name("train")] = train_standard_error
-            job_log_results[metric.result_name("test")] = test_value
-            job_log_results[metric.std_result_name("test")] = test_standard_error
+        parsed_metrics = [(metric, metric.parse(job_log)) for metric in cls.log_metrics]
+        for split, value_index, standard_error_index in (("train", 0, 1), ("test", 2, 3)):
+            for metric, values in parsed_metrics:
+                job_log_results[metric.result_name(split)] = values[value_index]
+                job_log_results[metric.std_result_name(split)] = values[standard_error_index]
         # Search for dictionary in log
         few_shot_eval_line = re.findall(r"({.*?})", job_log)
         # Retrieve last dictionary, in case other dictionaries were printed to the log
