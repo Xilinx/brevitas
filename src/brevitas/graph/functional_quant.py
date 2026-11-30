@@ -33,6 +33,7 @@ from brevitas.nn import QuantIdentity
 from brevitas.nn.mixin.parameter import QuantWeightMixin
 from brevitas.quant_tensor import _unpack_quant_tensor
 from brevitas.quant_tensor import QuantTensor
+from brevitas.utils.parametrization_utils import RotationWeightParametrization
 
 # Runtime quantization for calls to torch functional operators.
 
@@ -97,6 +98,33 @@ def _canonical_function(func: Callable) -> Callable:
 _CONTAINER_NAME = '_functional_quantizers'
 _STATE_NAME = '_functional_quantization_state'
 _MISSING = object()
+
+
+def _rotation_parametrized(module: nn.Module, name: str) -> bool:
+    """Only known rotation chains can safely precede functional weight quantization."""
+    if not is_parametrized(module, name):
+        return False
+    items = getattr(module.parametrizations, name)
+    return all(isinstance(item, RotationWeightParametrization) for item in items)
+
+
+def _original_parameter(module: nn.Module, name: str) -> Tensor:
+    if is_parametrized(module, name):
+        return getattr(module.parametrizations, name).original
+    return getattr(module, name)
+
+
+def _remove_functional_parametrization(module: nn.Module, name: str) -> None:
+    """Remove our final parametrization without removing an earlier rotation."""
+    items = getattr(module.parametrizations, name)
+    if not isinstance(items[-1], _QuantParametrization):
+        return
+    if len(items) == 1:
+        remove_parametrizations(module, name, leave_parametrized=False)
+    else:
+        del items[-1]
+
+
 _PARAMETER_DISPATCH_FUNCTIONS = {
     _grouped_mm_key,
     torch.nn.functional.linear,
@@ -316,10 +344,7 @@ class FunctionalQuantState:
         """Remove functional weight parametrizations and restore original parameters."""
         had_parametrizations = bool(self.registered_parametrizations)
         for owner, name in reversed(self.registered_parametrizations):
-            if is_parametrized(owner, name):
-                parametrizations = getattr(owner.parametrizations, name)
-                if any(isinstance(item, _QuantParametrization) for item in parametrizations):
-                    remove_parametrizations(owner, name, leave_parametrized=False)
+            _remove_functional_parametrization(owner, name)
         self.registered_parametrizations.clear()
         self.parametrizations_removed |= had_parametrizations
 
@@ -368,7 +393,23 @@ class _HookedMode(TorchFunctionMode):
                 continue
             self.hooks.append(module.register_forward_pre_hook(self._pre_hook(name)))
             self.hooks.append(module.register_forward_hook(self._post_hook(name), always_call=True))
+        # Rotation returns a new tensor, so its parameter provenance cannot be
+        # recovered from Tensor._base. Record it at the parametrization boundary.
+        for module in self.model.modules():
+            for name in getattr(module, 'parametrizations', {}):
+                items = getattr(module.parametrizations, name)
+                if any(isinstance(item, RotationWeightParametrization) for item in items):
+                    self.hooks.append(
+                        items.register_forward_hook(self._parametrized_output_hook(module, name)))
         self.hooks.append(self.model.register_forward_hook(self._reset_hook, always_call=True))
+
+    def _parametrized_output_hook(self, module: nn.Module, name: str) -> Callable:
+
+        def hook(_items, _args, output):
+            if not isinstance(output, QuantTensor):
+                self._record_view(output, _ParameterView(owner=(module, name)))
+
+        return hook
 
     def _remove_hooks(self) -> None:
         """Remove managed hooks and discard transient forward state."""
@@ -614,7 +655,7 @@ class _FunctionalQuantBuilder(_HookedMode):
         """Validate and normalize owner-level weight quantizer configuration."""
         owner_di_kwargs = dict(di_kwargs)
         owner_value = getattr(owner[0], owner[1], None)
-        if not isinstance(owner_value, nn.Parameter):
+        if not isinstance(owner_value, nn.Parameter) and not _rotation_parametrized(*owner):
             return owner_di_kwargs, 'its owner attribute is not an unparametrized Parameter'
 
         required = ('output_channel_dim', 'group_dim')
@@ -686,9 +727,14 @@ class _FunctionalQuantBuilder(_HookedMode):
                 parameter_view_full_owner=view.selector_dim is None)
 
         owner_di_kwargs, error = self._owner_quant_kwargs(owner, view, di_kwargs)
-        owners = tuple(self.tied_owners.get(id(owner_value), [owner]))
-        if any(is_parametrized(tied_module, attr) for tied_module, attr in owners):
+        owner_parameter = _original_parameter(*owner)
+        owners = tuple(self.tied_owners.get(id(owner_parameter), [owner]))
+        if any(is_parametrized(tied_module, attr) and not _rotation_parametrized(tied_module, attr)
+               for tied_module,
+               attr in owners):
             error = 'the owner is already parametrized'
+        if len(owners) > 1 and any(_rotation_parametrized(*tied_owner) for tied_owner in owners):
+            error = 'tied owners with rotations require independent quantizers'
         if any(isinstance(tied_module, QuantWeightMixin) and attr == 'weight' and
                tied_module.weight_quant.is_quant_enabled for tied_module,
                attr in owners):
@@ -766,7 +812,7 @@ class _FunctionalQuantBuilder(_HookedMode):
                     "activation quantization when configured.",
                     UserWarning)
                 continue
-            parameter = getattr(owner_module, owner_name)
+            parameter = _original_parameter(owner_module, owner_name)
             proxy = self._create_weight(plan.quant_class, plan.di_kwargs, parameter)
             self._add_quantizer(plan.quantizer_key, proxy)
             # Tied owners share one parametrization, so every read of the shared parameter
@@ -838,6 +884,9 @@ class _FunctionalQuantBuilder(_HookedMode):
             self, func: Callable, types: Tuple[Type, ...], args=(), kwargs=None) -> Any:
         """Create and apply quantizers while discovering each configured call."""
         kwargs = {} if kwargs is None else dict(kwargs)
+        if any(isinstance(module, RotationWeightParametrization)
+               for _, module in self.module_stack):
+            return func(*args, **kwargs)
         if func in _SELECT_FUNCTIONS or func in _TRANSPOSE_FUNCTIONS:
             output = func(*args, **kwargs)
             self._track_parameter_view(func, args, kwargs, output)
@@ -930,6 +979,9 @@ class functional_quantization_mode(_HookedMode):
             self, func: Callable, types: Tuple[Type, ...], args=(), kwargs=None) -> Any:
         """Route an intercepted call through its prepared argument quantizers."""
         kwargs = {} if kwargs is None else dict(kwargs)
+        if any(isinstance(module, RotationWeightParametrization)
+               for _, module in self.module_stack):
+            return func(*args, **kwargs)
         if func in _SELECT_FUNCTIONS or func in _TRANSPOSE_FUNCTIONS:
             output = func(*args, **kwargs)
             self._track_parameter_view(func, args, kwargs, output)
@@ -1046,6 +1098,4 @@ def remove_functional_quantization(model: nn.Module) -> None:
         delattr(model, _CONTAINER_NAME)
     for module in model.modules():
         for name in list(getattr(module, 'parametrizations', {}).keys()):
-            items = getattr(module.parametrizations, name)
-            if any(isinstance(item, _QuantParametrization) for item in items):
-                remove_parametrizations(module, name, leave_parametrized=False)
+            _remove_functional_parametrization(module, name)

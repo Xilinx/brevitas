@@ -10,6 +10,7 @@ from torch.nn.utils.parametrize import is_parametrized
 from torch.nn.utils.parametrize import register_parametrization
 from torch.utils.checkpoint import checkpoint
 
+from brevitas.graph.equalize import fuse_parametrizations
 from brevitas.graph.functional_quant import grouped_mm_functions
 from brevitas.graph.quantize import _QuantParametrization
 from brevitas.graph.quantize import functional_quantization_mode
@@ -25,6 +26,7 @@ from brevitas.quant.scaled_int import Int8ActPerTensorFloat
 from brevitas.quant.scaled_int import Int8WeightPerChannelFloat
 from brevitas.quant.scaled_int import Int8WeightPerTensorFloat
 from brevitas.quant_tensor import QuantTensor
+from brevitas.utils.parametrization_utils import RotationWeightParametrization
 from tests.marker import requires_pt_ge
 
 
@@ -424,6 +426,138 @@ def native_cpu_grouped_mm():
 
 @requires_pt_ge('1.12')
 class TestFunctionalQuantizationMode:
+
+    @pytest.mark.parametrize(
+        'weight_quant, learned_scale',
+        [
+            (Int8WeightPerTensorFloat, False),
+            (Int8WeightPerChannelFloat, False),
+            (Int8WeightPerTensorFloat.let(scaling_impl_type='parameter_from_stats'), True),])
+    def test_rotation_weight_quantization_survives_fusion(self, weight_quant, learned_scale):
+        model = FunctionalBlock()
+        rotation = nn.Parameter(
+            torch.tensor([[0.8, 0.6, 0., 0.], [-0.6, 0.8, 0., 0.], [0., 0., 0.8, 0.6],
+                          [0., 0., -0.6, 0.8]]))
+        rotate = RotationWeightParametrization(rotation, lambda x, r, k: x @ r, axis=1)
+        register_parametrization(model, 'weight', rotate)
+        original = model.parametrizations.weight.original
+        x = torch.randn(2, 4)
+        state = prepare_functional_quantization(
+            model, {F.linear: (None, None, weight_quant)}, example_inputs=(x,))
+        assert state.registered_parametrizations == [(model, 'weight')]
+        assert list(model.parametrizations.weight)[0] is rotate
+        assert isinstance(model.parametrizations.weight[-1], _QuantParametrization)
+
+        with functional_quantization_mode(state):
+            output = model(x)
+            proxy = model.parametrizations.weight[-1].proxy
+            quantizer_params = dict(proxy.named_parameters())
+            if learned_scale:
+                assert quantizer_params
+            assert torch.allclose(output, F.linear(x, proxy(rotate(original)).value))
+            output.sum().backward()
+            assert original.grad is not None
+            assert rotation.grad is not None
+            with torch.no_grad():
+                rotated_weight = rotate(original).detach().clone()
+                fuse_parametrizations(model)
+                assert len(model.parametrizations.weight) == 1
+                assert isinstance(model.parametrizations.weight[0], _QuantParametrization)
+                if learned_scale:
+                    fused_quantizer_params = dict(proxy.named_parameters())
+                    assert fused_quantizer_params.keys() == quantizer_params.keys()
+                    assert all(
+                        fused_quantizer_params[name] is param for name,
+                        param in quantizer_params.items())
+                assert torch.allclose(model.parametrizations.weight.original, rotated_weight)
+                assert torch.allclose(model(x), output.detach())
+                with functional_quantization_mode(state, enabled=False):
+                    assert torch.allclose(model(x), F.linear(x, rotated_weight))
+        state.cleanup()
+        assert not is_parametrized(model, 'weight')
+        assert torch.allclose(model.weight, rotated_weight)
+
+    def test_cleanup_retains_preexisting_rotation(self):
+        model = FunctionalBlock()
+        rotate = RotationWeightParametrization(
+            nn.Parameter(torch.eye(4)), lambda x, r, k: x @ r, axis=1)
+        register_parametrization(model, 'weight', rotate)
+        original = model.parametrizations.weight.original
+        state = prepare_functional_quantization(
+            model, {F.linear: (None, None, Int8WeightPerTensorFloat)},
+            example_inputs=(torch.randn(2, 4),))
+        state.cleanup()
+        assert is_parametrized(model, 'weight')
+        assert len(model.parametrizations.weight) == 1
+        assert model.parametrizations.weight[0] is rotate
+        assert model.parametrizations.weight.original is original
+
+    def test_rotation_internals_are_not_functional_call_sites(self):
+        model = FunctionalBlock()
+        rotate = RotationWeightParametrization(
+            nn.Parameter(torch.eye(4)), lambda x, r, k: torch.matmul(x, r), axis=1)
+        register_parametrization(model, 'weight', rotate)
+        x = torch.randn(2, 4)
+        state = prepare_functional_quantization(
+            model, {
+                F.linear: (None, None, Int8WeightPerTensorFloat),
+                torch.matmul: Int8ActPerTensorFloat},
+            example_inputs=(x,))
+        assert all(func is not torch.matmul for _, func, _ in state.calls)
+        with functional_quantization_mode(state):
+            model(x).sum().backward()
+            assert rotate.rot_mat.grad is not None
+            fuse_parametrizations(model)
+            model(x)
+        state.cleanup()
+
+    def test_rotation_fusion_preserves_tied_functional_weights(self):
+
+        class Model(TiedTwoUseFunctionalWeightModel):
+
+            def __init__(self):
+                super().__init__()
+                self.rotated = SharedFunctionalWeight(nn.Parameter(torch.randn(3, 4)))
+                rotation = nn.Parameter(torch.diag(torch.tensor([-1., 1., 1., 1.])))
+                register_parametrization(
+                    self.rotated,
+                    'weight',
+                    RotationWeightParametrization(rotation, lambda x, r, k: x @ r, axis=1))
+
+            def forward(self, x):
+                return super().forward(x) + self.rotated(x)
+
+        def weight_resolver(module, name, index):
+            return Int8WeightPerTensorFloat if name != 'rotated' else None
+
+        model = Model()
+        x = torch.randn(2, 4)
+        state = prepare_functional_quantization(
+            model, {F.linear: (None, None, weight_resolver)}, example_inputs=(x,))
+        original = model.first.parametrizations.weight.original
+        with functional_quantization_mode(state):
+            expected = model(x)
+            fuse_parametrizations(model)
+            assert model.first.parametrizations.weight.original is original
+            assert model.second.parametrizations.weight.original is original
+            assert not is_parametrized(model.rotated, 'weight')
+            assert torch.equal(model(x), expected)
+        state.cleanup()
+        assert model.first.weight is model.second.weight
+
+    def test_tied_rotated_owners_warn_instead_of_sharing_weight_quantizer(self):
+        model = TiedTwoUseFunctionalWeightModel()
+        rotate = RotationWeightParametrization(
+            nn.Parameter(torch.eye(4)), lambda x, r, k: x @ r, axis=1)
+        register_parametrization(model.first, 'weight', rotate)
+        with pytest.warns(UserWarning, match='tied owners with rotations'):
+            state = prepare_functional_quantization(
+                model, {F.linear: (None, None, Int8WeightPerTensorFloat)},
+                example_inputs=(torch.randn(2, 4),))
+        assert not state.registered_parametrizations
+        assert len(model.first.parametrizations.weight) == 1
+        state.cleanup()
+        assert model.first.parametrizations.weight[0] is rotate
 
     def test_parameter_view_quantizes_selected_expert_only(self):
         model = StackedFunctionalWeightModel()
