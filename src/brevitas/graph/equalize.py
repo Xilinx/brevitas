@@ -1748,7 +1748,7 @@ def _compute_rotations(
 
 
 # This function is adapted from https://github.com/huggingface/accelerate/blob/main/src/accelerate/utils/modeling.py
-def _untie_parameters_with_parametrizations(model: torch.nn.Module):
+def _untie_parameters_with_parametrizations(model: torch.nn.Module, preserved):
     # get ALL model parameters and their names
     all_named_parameters = {
         name: param for name, param in model.named_parameters(remove_duplicate=False)}
@@ -1769,6 +1769,10 @@ def _untie_parameters_with_parametrizations(model: torch.nn.Module):
         # which subset of tied parameters are original tied parameters of the module
         if len(tied_param_name_split) >= 3 and tied_param_name_split[
                 -3] == "parametrizations" and tied_param_name_split[-1] == "original":
+            owner_path = ".".join(tied_param_name_split[:-3])
+            owner = recurse_getattr(model, owner_path) if owner_path else model
+            if (owner, tied_param_name_split[-2]) in preserved:
+                continue
             # If that is the case, retrieve the parent module
             parent_module = recurse_getattr(model, ".".join(tied_param_name_split[:-1]))
             # And set to a new parameter, thus breaking the tie
@@ -1778,8 +1782,21 @@ def _untie_parameters_with_parametrizations(model: torch.nn.Module):
 
 
 def fuse_parametrizations(model: nn.Module) -> nn.Module:
+    from brevitas.graph.functional_quant import _CONTAINER_NAME
+    from brevitas.graph.functional_quant import _QuantParametrization
+
+    # Functional weight quantization must remain live across rotation fusion.
+    preserved = set()
+    functional_proxies = set()
+    for module in model.modules():
+        quantizers = getattr(module, _CONTAINER_NAME, None)
+        if quantizers is not None:
+            functional_proxies.update(quantizers.modules())
+        for name, items in getattr(module, 'parametrizations', {}).items():
+            if isinstance(items[-1], _QuantParametrization):
+                preserved.add((module, name))
     # First of all, parameters that have parametrizations need to be untied
-    model = _untie_parameters_with_parametrizations(model)
+    model = _untie_parameters_with_parametrizations(model, preserved)
     # Then, parametrizations can be safely removed
     for module in model.modules():
         if parametrize.is_parametrized(module):
@@ -1788,10 +1805,21 @@ def fuse_parametrizations(model: nn.Module) -> nn.Module:
             # Remove parametrizations from each tensor
             for tensor_name in tensor_names:
                 if parametrize.is_parametrized(module) and tensor_name in module.parametrizations:
+                    functional_quant = None
+                    if (module, tensor_name) in preserved:
+                        items = getattr(module.parametrizations, tensor_name)
+                        if len(items) == 1:
+                            continue
+                        # Fuse the rotation without quantizing its value, then
+                        # restore the same live quantizer on the fused weight.
+                        functional_quant = items[-1]
+                        del items[-1]
                     # Check if the module has any quantization-related children
                     state_dict = None
                     is_proxy_compiled = False
                     for submodule in module.modules():
+                        if submodule in functional_proxies:
+                            continue
                         if isinstance(
                                 submodule,
                             (WeightQuantProxyFromInjectorBase, BiasQuantProxyFromInjectorBase)):
@@ -1801,6 +1829,14 @@ def fuse_parametrizations(model: nn.Module) -> nn.Module:
                     # The rotated tensor is saved by setting leave_parametrized=True
                     parametrize.remove_parametrizations(
                         module, tensor_name, leave_parametrized=True)
+                    if functional_quant is not None:
+                        previous_enabled = functional_quant._state.enabled
+                        functional_quant._state.enabled = False
+                        try:
+                            parametrize.register_parametrization(
+                                module, tensor_name, functional_quant)
+                        finally:
+                            functional_quant._state.enabled = previous_enabled
                     # Restore the state of the quantization modules, as these might have been reset
                     # when registering the parametrized parameter
                     if state_dict is not None:
