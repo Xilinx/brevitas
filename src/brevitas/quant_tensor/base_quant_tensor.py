@@ -119,6 +119,26 @@ class QuantTensor(Tensor):
             raise RuntimeError("Value and metadata are on different devices")
         return value_device
 
+    @property
+    def is_per_tensor(self):
+        """Return whether every tensor-valued metadata field holds a single value."""
+        return all(
+            getattr(self, attribute).numel() == 1
+            for attribute in self._quant_tensor_metadata
+            if isinstance(getattr(self, attribute), Tensor))
+
+    def _layout_op(self, tensor_op, *args, **kwargs):
+        """
+        Apply an op that rearranges elements across dimensions (e.g. view, flatten).
+
+        Per-tensor metadata is unaffected by such ops, else the metadata layout no longer matches the value, so the dequantized
+        Tensor is returned.
+        """
+        value = tensor_op(self.value, *args, **kwargs)
+        if self.is_per_tensor:
+            return self.set(value=value)
+        return value
+
     def set(self, **kwargs):
         """
         Create a new QuantTensor with some fields replaced.
@@ -245,6 +265,11 @@ class GroupwiseQuantTensorMixin:
     @property
     def dequant_shape(self):
         return self._dequant_shape
+
+    @property
+    def is_per_tensor(self):
+        # Storage is grouped, so the expanded value cannot be stored back as-is.
+        return False
 
     def expand(self, expand_metadata=True):
         """Expand grouped storage and optionally its quantization metadata."""
