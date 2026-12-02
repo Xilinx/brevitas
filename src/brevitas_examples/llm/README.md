@@ -214,7 +214,7 @@ options:
   --permute-fn {absmax,massdiff,zigzag,random}
                         Permutation function to use. If None, no permutation is applied. Works with block rotations when both are enabled.
   --export-target EXPORT_TARGET
-                        Model export. One of 'vllm', 'shark', 'onnx_qcdq', 'sharded_torchmlir_group_weight', 'sharded_packed_torchmlir_group_weight', or 'gguf:<ftype>' (e.g. 'gguf:q4_k_s'; see
+                        Model export. One of 'vllm', 'onnx_qcdq', 'sharded_torchmlir_group_weight', 'sharded_packed_torchmlir_group_weight', or 'gguf:<ftype>' (e.g. 'gguf:q4_k_s'; see
                         brevitas_examples.llm.gguf_export.targets.GGUF_EXPORT_TARGETS for the full list of supported ftypes). Default: None
   --export-prefix EXPORT_PREFIX
                         Path prefix to use for the various export flows. If None, a path will be derived from the model name (default: None)

@@ -57,10 +57,7 @@ from brevitas_examples.llm.llm_quant.equalize import apply_act_equalization
 from brevitas_examples.llm.llm_quant.equalize import apply_weight_equalization
 from brevitas_examples.llm.llm_quant.eval import compute_float_evaluation_metrics
 from brevitas_examples.llm.llm_quant.eval import compute_quantized_evaluation_metrics
-from brevitas_examples.llm.llm_quant.export import _get_dataset_props
 from brevitas_examples.llm.llm_quant.export import BlockQuantProxyLevelManager
-from brevitas_examples.llm.llm_quant.export import convert_hf_hparams_to_gguf
-from brevitas_examples.llm.llm_quant.export import gguf_mapping
 from brevitas_examples.llm.llm_quant.gpxq import apply_gpfq
 from brevitas_examples.llm.llm_quant.gpxq import apply_gptq
 from brevitas_examples.llm.llm_quant.gpxq import apply_magr
@@ -83,12 +80,6 @@ from brevitas_examples.llm.llm_quant.svd_quant import apply_svd_quant
 from brevitas_examples.llm.llm_quant.trainer_utils import TRAINER_REGISTRY
 
 logging = setup_logger(__name__)
-
-try:
-    from brevitas.export.shark.manager import SharkManager
-except:
-    SharkManager = None
-    logging.debug("Shark-AI not installed, cannot export to Shark")
 
 # We need to patch this before anything else is executed
 patch_dynamo_export()
@@ -207,7 +198,7 @@ def set_seed(seed):
     torch.random.manual_seed(seed)
 
 
-def model_export(model, tokenizer, ref_input, args, config=None):
+def model_export(model, tokenizer, ref_input, args):
     # Use a float32 container by default; preserve the dtype for GGUF export.
     # Observed issues with llama.cpp and Qwen3 when upcasting to float32.
     if 'gguf' not in args.export_target:
@@ -247,33 +238,6 @@ def model_export(model, tokenizer, ref_input, args, config=None):
             model(**ref_input)
             remove_hooks(model)
             export_mode.export_manager.export(model, tokenizer, args.export_prefix)
-    elif args.export_target == 'shark':
-        assert SharkManager is not None, "Please install shark-ai to export to Shark"
-        from sharktank.types import Theta
-
-        if args.export_prefix is None:
-            export_path = "./dataset.irpa"
-        else:
-            os.makedirs(f"./{args.export_prefix}", exist_ok=True)
-            export_path = f"./{args.export_prefix}/dataset.irpa"
-
-        print(f"Exporting the model in {export_path}")
-
-        export = SharkManager(config=config)
-        with torch.no_grad():
-            model = offload_model(model)
-            ds = export.export(model, **ref_input)
-        properties = ds.properties
-        root_theta = ds.root_theta.flatten()
-
-        # Export is always upcast to float32, and if we don't update the properties, it will fail
-        properties['torch_dtype'] = 'float32'
-        root_theta = Theta(gguf_mapping(root_theta, config))
-        properties = convert_hf_hparams_to_gguf(_get_dataset_props(properties))
-        root_theta.rename_tensors_to_paths()
-        ds.properties = properties
-        ds.root_theta = root_theta
-        ds.save(export_path, io_report_callback=None)
 
 
 # Recursive function to unwrap equalized layers
@@ -303,7 +267,6 @@ def quantize_llm(args, extra_args=None):
     dtype = next(model.parameters()).dtype
     rotation_dtype = getattr(
         torch, args.rotation_dtype) if args.rotation_dtype is not None else None
-    config = model.config
     print("Model loaded.")
     model.eval()
     tokenizer = AutoTokenizer.from_pretrained(args.model)
@@ -844,7 +807,7 @@ def quantize_llm(args, extra_args=None):
 
         if args.export_target:
             print(f"Export to {args.export_target}")
-            model_export(model, tokenizer, next(iter(calibration_loader)), args, config)
+            model_export(model, tokenizer, next(iter(calibration_loader)), args)
 
     eval_results = {
         "float_ppl": float_ppl,

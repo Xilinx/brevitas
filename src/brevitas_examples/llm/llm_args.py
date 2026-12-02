@@ -17,7 +17,6 @@ from brevitas_examples.llm.llm_quant.piso_args import ScaleOptimizerArgumentPars
 BASE_EXPORT_TARGETS = [
     None,
     'vllm',
-    'shark',
     'onnx_qcdq',
     'sharded_torchmlir_group_weight',
     'sharded_packed_torchmlir_group_weight']
@@ -496,7 +495,7 @@ def create_args_parser() -> ArgumentParser:
         '--export-target',
         default=None,
         type=lazy_validate_export_target,
-        help="Model export. One of 'vllm', 'shark', 'onnx_qcdq', 'sharded_torchmlir_group_weight', "
+        help="Model export. One of 'vllm', 'onnx_qcdq', 'sharded_torchmlir_group_weight', "
         "'sharded_packed_torchmlir_group_weight', or 'gguf:<ftype>' (e.g. 'gguf:q4_k_s'; see "
         "brevitas_examples.llm.gguf_export.targets.GGUF_EXPORT_TARGETS for the full list of "
         "supported ftypes). Default: %(default)s")
