@@ -64,9 +64,11 @@ class QuantConfigBrevitas(QuantizationConfig):
 
     def layer_quant_configs(self, prefix: str) -> Dict[str, Any]:
         base_config = self.config.get(prefix) or {}
-        return {
+        configs = {
             f"{param}_config": base_config.get(f"{param}_quant", None)
-            for param in ["weight", "bias", "output", "input", "rotation"]}
+            for param in ["weight", "bias", "output", "input"]}
+        configs["rotation_config"] = base_config.get("rotation_config", None)
+        return configs
 
     def get_merged_linear_method(self, prefix: str) -> "QuantizeMethodBase":
         """Quantization method of a layer that vLLM merges from layers that are exported separately.
@@ -121,11 +123,13 @@ class QuantConfigBrevitas(QuantizationConfig):
 
         # Q/K/V quantizers are exported from the QuantScaledDotProductAttention module, which
         # matches the name of vLLM's Attention layer
-        elif f"{prefix}.k_transposed_quant" in self.config:
+        elif (f"{prefix}.k_transposed_quant" in self.config or
+              (self.config.get(prefix) or {}).get('qk_rotation_config') is not None):
             quant_configs = {
-                'q_config': self.config[f"{prefix}.q_scaled_quant"].get('act_quant', None),
-                'k_config': self.config[f"{prefix}.k_transposed_quant"].get('act_quant', None),
-                'v_config': self.config[f"{prefix}.v_quant"].get('act_quant', None)}
+                'q_config': self.config.get(f"{prefix}.q_scaled_quant", {}).get('act_quant'),
+                'k_config': self.config.get(f"{prefix}.k_transposed_quant", {}).get('act_quant'),
+                'v_config': self.config.get(f"{prefix}.v_quant", {}).get('act_quant'),
+                'qk_rotation_config': (self.config.get(prefix) or {}).get('qk_rotation_config')}
             return QuantAttentionMethod(self, quant_configs=quant_configs)
 
         return None

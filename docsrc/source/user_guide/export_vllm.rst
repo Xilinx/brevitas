@@ -97,6 +97,8 @@ Static per-tensor quantization of the attention query, key, and value is support
 ``--quant-sdpa eager`` and ``--attn-quant-config`` set to ``kv`` or ``qkv``. Keys and values are
 quantized before being written to the KV cache. The quantization of the softmax output
 (``--attn-quant-config qkvs``) is not supported, since vLLM attention kernels never materialize it.
+For models with SpinQuant query/key rotations, vLLM also applies the per-head rotation before
+attention quantization and before keys enter the cache.
 
 
 
@@ -354,12 +356,14 @@ YAML configuration with ``vllm_eval_config``, together with ``export_target: vll
    export_target: [vllm]
    vllm_eval_config: [/path/to/vllm_eval.yaml]
 
-The configuration is checked before any job starts. After quantization, each job exports the model
-into ``vllm_export`` within its job folder, and ``brevitas_vllm_eval`` runs in a separate process on
-the GPUs of the job, storing its outputs in ``vllm_eval``. Its metrics are added to the results with
+The configuration is checked before any job starts. Each job runs quantization and export in a
+subprocess, writing the model to ``vllm_export`` within its job folder. Once that process has exited
+and released its GPU allocations, ``brevitas_vllm_eval`` runs in a separate process on the GPUs of
+the job, storing its outputs in ``vllm_eval``. Its metrics are added to the results with
 a ``vllm_`` prefix, so that they appear in ``results.csv`` next to the metrics computed by Brevitas.
 To save disk space, the export is deleted after the evaluation, even if it fails, unless
 ``vllm_eval_keep_export`` is set to ``true``.
+An existing ``vllm_export`` directory is not overwritten or removed; move it before rerunning the job.
 
 ``vllm_eval_config`` can also be a list of configurations, and the export is then evaluated once with
 each of them, in order. The lm_eval backend needs it to evaluate likelihood and generative tasks, since it
@@ -384,8 +388,7 @@ Brevitas must be installed in that environment from the same repository, since v
 import vLLM, the evaluation harness and the plugin. Without ``python``, the evaluation runs in the
 environment of the benchmark. ``brevitas_vllm_eval`` itself ignores ``python``.
 
-The benchmark process keeps part of the GPU memory while vLLM runs, so ``gpu_memory_utilization``
-might need to be lowered. The evaluation can use all the GPUs assigned to each job through
+The evaluation can use all the GPUs assigned to each job through
 ``--num-gpus-per-process``, by setting ``parallelism`` in the evaluation configuration.
 
 The ``config.yaml`` of each job folder contains the arguments of the quantization, and it can be

@@ -5,18 +5,20 @@ from argparse import ArgumentParser
 from argparse import Namespace
 import ast
 from functools import lru_cache
-import gc
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Any
 from typing import Dict
 from typing import List
 from typing import Optional
 from typing import Tuple
+
+import yaml
 
 from brevitas_examples.common.benchmark.utils import BenchmarkUtils
 from brevitas_examples.common.benchmark.utils import EntryPointUtils
@@ -167,6 +169,37 @@ def remove_vllm_export(args: Namespace, job_folder: str) -> None:
         shutil.rmtree(export_dir)
 
 
+def run_vllm_eval_job(args: Namespace, extra_args: Optional[List[str]],
+                      job_folder: str) -> Tuple[Dict[str, Any], None]:
+    """Release the quantization process and its GPU allocations before evaluating the export."""
+    job_args = {
+        key: value for key,
+        value in vars(args).items() if key not in VLLM_EVAL_KEYS and not key.startswith('_')}
+    job_args['export_prefix'] = vllm_export_dir(job_folder)
+    os.mkdir(job_args['export_prefix'])
+    try:
+        with tempfile.TemporaryDirectory(prefix='vllm_job_', dir=job_folder) as temp_dir:
+            args_path = os.path.join(temp_dir, 'args.yaml')
+            results_path = os.path.join(temp_dir, 'results.json')
+            with open(args_path, 'w') as f:
+                yaml.safe_dump(job_args, f)
+            cmd = [
+                sys.executable,
+                '-m',
+                'brevitas_examples.llm.benchmark.vllm_job',
+                args_path,
+                results_path,
+                *(extra_args or [])]
+            sys.stdout.flush()
+            sys.stderr.flush()
+            subprocess.run(cmd, stdout=sys.stdout, stderr=sys.stderr, check=True)
+            with open(results_path) as f:
+                results = json.load(f)
+        return {**results, **evaluate_vllm_export(args, job_folder)}, None
+    finally:
+        remove_vllm_export(args, job_folder)
+
+
 class LLMEntryPointUtils(EntryPointUtils):
 
     argument_parser: ArgumentParser = create_args_parser()
@@ -221,24 +254,11 @@ class LLMEntryPointUtils(EntryPointUtils):
             args: Namespace,
             extra_args: Optional[List[str]] = None,
             job_folder: Optional[str] = None) -> Tuple[Dict, Any]:
-        import torch
+        if uses_vllm_eval(args):
+            return run_vllm_eval_job(args, extra_args, job_folder)
 
         from brevitas_examples.llm.main import quantize_llm
-
-        if not uses_vllm_eval(args):
-            return quantize_llm(args=args, extra_args=extra_args)
-
-        args.export_prefix = vllm_export_dir(job_folder)
-        try:
-            results, model = quantize_llm(args=args, extra_args=extra_args)
-            # Free the GPU memory held by the quantized model before vLLM allocates its own
-            del model
-            gc.collect()
-            torch.cuda.empty_cache()
-            vllm_results = evaluate_vllm_export(args, job_folder)
-        finally:
-            remove_vllm_export(args, job_folder)
-        return {**results, **vllm_results}, None
+        return quantize_llm(args=args, extra_args=extra_args)
 
 
 class LLMGridBenchmark(BenchmarkUtils):

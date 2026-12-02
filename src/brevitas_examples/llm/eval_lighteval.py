@@ -42,11 +42,8 @@ from lighteval.pipeline import Pipeline
 from lighteval.pipeline import PipelineParameters
 from lighteval.tasks.lighteval_task import LightevalTaskConfig
 from lighteval.tasks.requests import Doc
-<<<<<<< HEAD
 from lighteval.tasks.requests import SamplingMethod
 import numpy as np
-=======
->>>>>>> 4227d7f1a9 (vLLM eval model)
 from torch import nn
 from transformers import AutoTokenizer
 

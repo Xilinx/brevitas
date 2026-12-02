@@ -240,6 +240,7 @@ class QuantAttentionMethod(BaseKVCacheMethod):
         self.q_quant = configure_proxy(quant_configs["q_config"])
         self.k_quant = configure_proxy(quant_configs["k_config"])
         self.v_quant = configure_proxy(quant_configs["v_config"])
+        self.qk_rotation = configure_rotation(quant_configs.get("qk_rotation_config"))
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         super().process_weights_after_loading(layer)
@@ -247,6 +248,9 @@ class QuantAttentionMethod(BaseKVCacheMethod):
 
     def quantize_qkv(self, layer: torch.nn.Module, args: Tuple[Any, ...]) -> Tuple[Any, ...]:
         query, key, value, *other_args = args
+        if self.qk_rotation is not None:
+            query = rotate(query, self.qk_rotation)
+            key = rotate(key, self.qk_rotation)
         if self.q_quant is not None:
             # Brevitas quantizes the query after the softmax scale is applied
             scale = layer.impl.scale

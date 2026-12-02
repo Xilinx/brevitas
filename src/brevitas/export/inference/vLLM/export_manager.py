@@ -10,6 +10,7 @@ so that a model can be quantized and exported in an environment where vLLM is no
 import json
 from json import JSONEncoder
 import os
+import types
 from typing import Any
 
 import torch
@@ -22,10 +23,12 @@ from brevitas.export.manager import _set_proxy_export_mode
 from brevitas.export.manager import _set_recurrent_layer_export_handler
 from brevitas.export.manager import _set_recurrent_layer_export_mode
 from brevitas.export.manager import BaseManager
+from brevitas.nn.equalized_layer import functional_rotate_input
 from brevitas.nn.equalized_layer import RotatedModule
 from brevitas.nn.mixin import QuantLayerMixin
 from brevitas.nn.quant_embedding import QuantEmbedding
 from brevitas.proxy.quant_proxy import QuantProxyFromInjector
+from brevitas.utils.torch_utils import same_storage
 
 from ..handler import FloatInferencetHandler
 from ..handler import FloatWeightInferencetHandler
@@ -46,6 +49,19 @@ class EncodeTensor(JSONEncoder, Dataset):
                 obj = obj.to(torch.float32)
             return obj.cpu().detach().numpy().tolist()
         return super(EncodeTensor, self).default(obj)
+
+
+def _ties_embeddings(model: Module) -> bool:
+    input_embeddings = getattr(model, 'get_input_embeddings', lambda: None)()
+    output_embeddings = getattr(model, 'get_output_embeddings', lambda: None)()
+    if input_embeddings is None or output_embeddings is None:
+        return True
+    input_weight, output_weight = input_embeddings.weight, output_embeddings.weight
+    if input_weight is output_weight:
+        return True
+    if 'meta' in (input_weight.device.type, output_weight.device.type):
+        return False
+    return same_storage(input_weight, output_weight)
 
 
 class vLLMExportManager(BaseManager):
@@ -76,27 +92,30 @@ class vLLMExportManager(BaseManager):
         class_type = type(module)
 
         def unwrap(self, destination=None, prefix='', keep_vars=False):
-            inner_module_prefix = 'layer'
             output_dict = super(class_type, self).state_dict(
                 destination=destination, prefix=prefix, keep_vars=keep_vars)
-            layer_keys = [k for k in output_dict.keys() if inner_module_prefix in k]
-            wrapper_keys = [k for k in output_dict.keys() if inner_module_prefix not in k]
-            # For vLLM Export, we only want to export the inner module's state dict, so we remove the wrapper keys
-            # The
-            for k in wrapper_keys:
-                del output_dict[k]
-
-            for k in layer_keys:
+            inner_prefix = prefix + 'layer.'
+            for k in [key for key in output_dict if key.startswith(prefix)]:
                 v = output_dict.pop(k)
-                output_dict.update({k.replace('layer.', ''): v})
+                if k.startswith(inner_prefix):
+                    output_dict[prefix + k[len(inner_prefix):]] = v
             return output_dict
 
         module.orig_state_dict = module.state_dict
-        module.state_dict = unwrap
+        module.state_dict = types.MethodType(unwrap, module)
 
     @staticmethod
     def export(model: Module, tokenizer: Any, filepath: str) -> None:
         layers_to_restore = list()
+        try:
+            vLLMExportManager._export(model, tokenizer, filepath, layers_to_restore)
+        finally:
+            for layer in layers_to_restore:
+                layer.state_dict = layer.orig_state_dict
+                del layer.orig_state_dict
+
+    @staticmethod
+    def _export(model: Module, tokenizer: Any, filepath: str, layers_to_restore: list) -> None:
         json_to_save = dict()
         os.makedirs(filepath, exist_ok=True)
         for name, module in model.named_modules():
@@ -137,17 +156,30 @@ class vLLMExportManager(BaseManager):
                         proxy_dict['class_type'] = export_handler.__class__.__name__
                         json_to_save[name][proxy_name] = proxy_dict
 
+        for name, module in model.named_modules():
+            if (getattr(module, 'pre_process_q', None) is functional_rotate_input and
+                    getattr(module, 'pre_process_k', None) is functional_rotate_input):
+                head_dim = getattr(model.config, 'head_dim', None)
+                if not head_dim:
+                    head_dim = model.config.hidden_size // model.config.num_attention_heads
+                json_to_save.setdefault(name, dict())['qk_rotation_config'] = {
+                    'hidden_dim': head_dim}
+
         json_filename = os.path.join(filepath, 'brevitas_config.json')
         with open(json_filename, 'w+') as f:
             json.dump(json_to_save, f, cls=EncodeTensor)
 
+        untie = getattr(model.config, 'tie_word_embeddings', False) and not _ties_embeddings(model)
+        if untie:
+            model.config.tie_word_embeddings = False
         token = config.IGNORE_PROXY_KEYS.set(True)
-        model.save_pretrained(filepath)
-        tokenizer.save_pretrained(filepath)
-        config.IGNORE_PROXY_KEYS.reset(token)
-
-        for layer in layers_to_restore:
-            layer.state_dict = layer.orig_state_dict
+        try:
+            model.save_pretrained(filepath)
+            tokenizer.save_pretrained(filepath)
+        finally:
+            config.IGNORE_PROXY_KEYS.reset(token)
+            if untie:
+                model.config.tie_word_embeddings = True
 
         # vLLM rejects a folder without it with a generic error, e.g., if save_pretrained is mocked
         if not os.path.isfile(os.path.join(filepath, 'config.json')):

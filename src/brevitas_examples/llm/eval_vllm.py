@@ -365,6 +365,12 @@ def evaluate(args: Namespace) -> dict[str, int | float]:
     # torch.cuda.is_available() in this process (e.g., by the libraries of a task) already prevents
     # a forked process from using CUDA. A spawned one starts clean.
     os.environ.setdefault('VLLM_WORKER_MULTIPROC_METHOD', 'spawn')
+    # IFEval uses NLTK data; use a per-user cache rather than a shared data directory.
+    if 'NLTK_DATA' not in os.environ:
+        nltk_data = os.path.join(
+            os.environ.get('XDG_CACHE_HOME', os.path.expanduser('~/.cache')), 'nltk_data')
+        os.makedirs(nltk_data, mode=0o700, exist_ok=True)
+        os.environ['NLTK_DATA'] = nltk_data
     model_path = _validate_model(args)
     output_dir = Path(args.output_dir).expanduser()
     output_dir.mkdir(parents=True, exist_ok=True)
