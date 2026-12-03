@@ -36,6 +36,7 @@ import torch.nn as nn
 from brevitas.graph.calibrate import quantization_status_manager
 from brevitas.graph.calibrate import QuantizationStatusManager
 from brevitas.graph.gptq import GPTQ
+from brevitas.graph.gpxq import materialize_layer_params
 from brevitas.graph.gpxq import process_layer_input
 from brevitas.graph.layerwise_hook import layerwise_hook_mode
 from brevitas.graph.piso.solvers import SCALE_SOLVER_REGISTRY
@@ -50,7 +51,6 @@ from brevitas.graph.piso.utils import _set_base_scale
 from brevitas.graph.piso.utils import compute_group_importance_permutation
 from brevitas.graph.qronos import Qronos
 from brevitas.graph.utils import is_quant_module
-from brevitas.utils.torch_utils import materialized_params
 from brevitas.utils.torch_utils import StopFwdException
 
 # How the solver uses the Hessian H (and G): 'dense' keeps the full matrices
@@ -118,9 +118,8 @@ class ScaleOptimizer:
         diagonal H, greedy sequential), runs it in batches over output
         channels, and stores optimal_s * threshold into the weight quantizer's
         scaling parameter. H/G are the Hessians of Eq. H,G-def; if
-        cross_act_objective is set, G is required. If the layer is offloaded, its
-        params are materialized for the update, unless the caller (e.g. GPTQ/Qronos)
-        has already materialized them.
+        cross_act_objective is set, G is required. If the layer is offloaded, the
+        caller must materialize its params (see materialized_params).
 
         Solver-specific work is split across _select_solver (choose the function),
         _prepare_matrices (shape/permute H/G/W) and _bind_solver_matrices (bind
@@ -128,13 +127,13 @@ class ScaleOptimizer:
         """
         if not ScaleOptimizer.is_layer_valid(layer):
             return
-        # Materialize the params if offloaded (e.g., meta device with accelerate). If the caller
-        # (e.g. GPTQ/Qronos) has already materialized them, this is a no-op.
-        with materialized_params(layer):
-            self._single_layer_update(layer, H, G)
+        # If the layer is offloaded with accelerate, the caller must materialize its params
+        # (e.g., PiSOLayerHandler.single_layer_update, or GPTQ/Qronos for interleaved PiSO)
+        if any(p.is_meta for p in layer.parameters()):
+            raise RuntimeError(
+                "The params of the layer are on the meta device (offloaded): call "
+                "single_layer_update within materialized_params(layer)")
 
-    def _single_layer_update(
-            self, layer: nn.Module, H: Optional[torch.Tensor], G: Optional[torch.Tensor]):
         if self.cross_act_objective and G is None:
             raise ValueError("Expected matrix G to not be None for cross_act_objective=True")
 
@@ -402,8 +401,8 @@ class ScaleOptimizerGroupInterleaved(ScaleOptimizer):
         column order the caller is using) so later single_group_update calls can
         map a column index to its group. Must be paired with clear_scale_optimizer_params.
 
-        Expects layer's params to be allocated already: GPTQ and Qronos both call
-        allocate_params at the top of single_layer_update.
+        Expects layer's params to be materialized already: GPTQ and Qronos materialize
+        them for their whole single_layer_update (materialize_layer_params).
         """
         if self._params_initialized:
             raise RuntimeError(
@@ -649,8 +648,8 @@ class PiSOLayerHandler():
         if not self.single_forward:
             raise StopFwdException
 
+    @materialize_layer_params
     def single_layer_update(self):
-        # ScaleOptimizer.single_layer_update materializes the layer params here.
         self.scale_optimizer.single_layer_update(layer=self.layer, H=self.H, G=self.G)
         del self.H
         if self.scale_optimizer.cross_act_objective:
