@@ -108,6 +108,17 @@ def q4_0_quant_block(blocks: np.array, scale=None, zp=None):
     return np.concatenate([d, q], axis=-1)
 
 
+@register_block(gguf.GGMLQuantizationType.Q5_0)
+def q5_0_quant_block(blocks: np.array, scale=None, zp=None):
+    """Pack signed [-16, 15] codes, preserving the signed fp16 scale."""
+    assert scale is not None
+    codes = (blocks.astype(np.int32) + 16).clip(0, 31).astype(np.uint8)
+    high = np.packbits(codes >> np.uint8(4), axis=-1, bitorder='little')
+    low = (codes[:, :16] & np.uint8(15)) | ((codes[:, 16:] & np.uint8(15)) << np.uint8(4))
+    d = scale.reshape((-1, 1)).astype(np.float16).view(np.uint8)
+    return np.concatenate([d, high, low], axis=-1)
+
+
 @register_block(gguf.GGMLQuantizationType.Q4_1)
 def q4_1_quant_block(blocks: np.array, scale=None, zp=None):
     # Pack pre-quantized codes in [0, 15] with scale d and zero-point zp; q4_1

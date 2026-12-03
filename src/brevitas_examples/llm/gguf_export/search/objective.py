@@ -60,7 +60,7 @@ MAGNITUDE_FORMS = tuple(_MAGNITUDES)
 
 # What the mean square of a magnitude term is taken over: a block (group), the run
 # of groups sharing a scale step on a nested grid, or the whole row.
-SCOPES = ('block', 'shared_step', 'row')
+SCOPES = ('block', 'shared_step', 'row', 'auto')
 
 
 def objective_weights(
@@ -78,6 +78,12 @@ def objective_weights(
     whose blocks share a scale step in runs; b has the same shape, and h, the
     diagonal of the covariance matrix, the shape of x without its rows.
     """
+    if scope == 'auto':
+        scope = 'shared_step' if x.dim() >= 4 else 'block'
+    # These forms do not depend on mean_sq, so their result is independent of scope.
+    if magnitude in ('one', 'square', 'abs', 'sqrt_abs'):
+        term = _MAGNITUDES[magnitude](x, None, factor)
+        return h * term, b * term
     if scope == 'shared_step' and x.dim() < 4:
         raise ValueError(
             "a 'shared_step' scope needs a quantizer whose scales are quantized on a grid "

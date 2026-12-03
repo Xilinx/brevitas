@@ -166,7 +166,10 @@ class GridOptimizer:
                 "covariance_mode 'diagonal' or 'identity'.")
 
     @staticmethod
-    def is_layer_valid(layer: nn.Module, solver: str = 'piso') -> bool:
+    def is_layer_valid(
+            layer: nn.Module,
+            solver: str = 'piso',
+            solver_kwargs: Optional[Dict[str, Any]] = None) -> bool:
         """Whether grid optimization with solver supports layer: a weight-quantized
         QuantLinear with a parameter-from-stats scale, whose quantizer the solver family
         accepts (see ScaleSolverFamily.check_layer). A weight-quantized QuantLinear that
@@ -179,7 +182,10 @@ class GridOptimizer:
                 "Skipping grid optimization: layer scale is not a "
                 "ParameterFromStatsFromParameterScaling.")
             return False
-        reason = SCALE_SOLVER_REGISTRY.get(solver).check_layer(layer)
+        family = SCALE_SOLVER_REGISTRY.get(solver)
+        reason = family.check_layer(layer)
+        if reason is None and hasattr(family, 'check_options'):
+            reason = family.check_options(layer, solver_kwargs or {})
         if reason is not None:
             warnings.warn(f"Skipping grid optimization: {reason}.")
             return False
@@ -332,7 +338,7 @@ class InterleavedGridOptimizer(GridOptimizer):
         (warning that the layer is skipped) when grid optimization does not support it.
 
         Meant as the grid_optimizer_factory of GPxQ, with kwargs bound by partial."""
-        if not cls.is_layer_valid(layer, solver):
+        if not cls.is_layer_valid(layer, solver, kwargs.get('solver_kwargs')):
             return None
         return cls(layer, solver=solver, **kwargs)
 
@@ -421,30 +427,42 @@ class StandaloneGridOptimizer(GridOptimizer, ModuleOptimizer):
             device='same',
             dtype=matrix_dtype)
         self.solves_mismatched_objective = solves_mismatched_objective
-        self.H = torch.zeros((self.groups, self.columns, self.columns),
-                             device=self.device,
-                             dtype=self.dtype)
-        self.G = torch.zeros_like(self.H) if solves_mismatched_objective else None
+        covariance_shape = ((self.groups, self.columns,
+                             self.columns) if self.covariance_mode == 'dense' else
+                            (self.groups, self.columns))
+        self.H = torch.zeros(covariance_shape, device=self.device, dtype=self.dtype)
+        self.G = (
+            torch.zeros_like(self.H)
+            if solves_mismatched_objective and self.covariance_mode != 'identity' else None)
         self.nsamples = 0
         self.nsamples_G = 0
         self.quant_input = None
 
     def update_batch(self, module, input, current_layer):
         current_layer.layer_names.add(self.name)
+        if self.covariance_mode == 'identity':
+            # Identity ignores activation statistics entirely.
+            raise StopFwdException
         inp_processed = self.process_input(input)
+
         # The orchestration layer runs the quantized pass before the float one, so a
         # stored quantized input means that this is the float pass.
         if self.quant_input is not None:
             # Accumulate G = X_tilde^T X, pairing this input with the stored one.
             self.nsamples_G = accumulate_covariance(
-                self.G, self.nsamples_G, self.quant_input, inp_processed)
+                self.G,
+                self.nsamples_G,
+                self.quant_input,
+                inp_processed,
+                diagonal=self.covariance_mode == 'diagonal')
             self.quant_input = None
         else:
             # Accumulate H = X_tilde^T X_tilde. For the mismatched objective, also store
             # this input to pair it with the float input of the next pass.
             if self.solves_mismatched_objective:
                 self.quant_input = inp_processed.to(dtype=self.H.dtype, copy=True)
-            self.nsamples = accumulate_covariance(self.H, self.nsamples, inp_processed)
+            self.nsamples = accumulate_covariance(
+                self.H, self.nsamples, inp_processed, diagonal=self.covariance_mode == 'diagonal')
         raise StopFwdException
 
     def single_layer_update(self):
@@ -524,7 +542,8 @@ class grid_optimization_mode(layerwise_hook_mode):
         )
 
     def _is_module_supported(self, module) -> bool:
-        return GridOptimizer.is_layer_valid(module, self.solver)
+        return GridOptimizer.is_layer_valid(
+            module, self.solver, self.grid_optimizer_kwargs['solver_kwargs'])
 
     def catch_stopfwd(self, *args, **kwargs):
         try:

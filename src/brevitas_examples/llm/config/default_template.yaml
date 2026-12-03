@@ -108,6 +108,7 @@ grid_opt_scale_placement: sweep
 grid_opt_solver: piso
 grid_opt_solver_batch_size: null
 grid_opt_sweep_step: null
+grid_opt_sweep_origin: -0.9
 grid_opt_sweep_steps: null
 grid_opt_use_quant_activations: true
 svd_quant: false

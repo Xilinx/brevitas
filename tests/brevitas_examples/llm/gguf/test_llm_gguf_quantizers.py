@@ -132,6 +132,7 @@ class _CustomKQuantTests:
 class TestQ4_0Custom(_CustomQuantTests):
     weight_quant = GGUFQ4_0WeightQuant
     qtype = Q4_0
+    restrict_scale_positive = False
 
 
 class TestQ4_1Custom(_CustomQuantTests):

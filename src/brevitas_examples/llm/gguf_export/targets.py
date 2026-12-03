@@ -15,6 +15,7 @@ FTYPE_MAP: dict[str, gguf.LlamaFileType] = {
     "bf16": gguf.LlamaFileType.MOSTLY_BF16,
     "q8_0": gguf.LlamaFileType.MOSTLY_Q8_0,
     "q6_k": gguf.LlamaFileType.MOSTLY_Q6_K,
+    "q5_0": gguf.LlamaFileType.MOSTLY_Q5_0,
     "q5_k": gguf.LlamaFileType.MOSTLY_Q5_K_S,
     "q5_k_s": gguf.LlamaFileType.MOSTLY_Q5_K_S,
     "q5_k_m": gguf.LlamaFileType.MOSTLY_Q5_K_M,

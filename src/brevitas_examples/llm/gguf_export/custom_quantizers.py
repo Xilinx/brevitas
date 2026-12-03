@@ -31,6 +31,7 @@ from .base_quantizers import GGUFQ3_KWeightQuant
 from .base_quantizers import GGUFQ4_0WeightQuant
 from .base_quantizers import GGUFQ4_1WeightQuant
 from .base_quantizers import GGUFQ4_KWeightQuant
+from .base_quantizers import GGUFQ5_0WeightQuant
 from .base_quantizers import GGUFQ5_KWeightQuant
 from .base_quantizers import GGUFQ6_KWeightQuant
 from .base_quantizers import GGUFQ8_0WeightQuant
@@ -71,6 +72,12 @@ class GGUFQ4_0(BaseQuantizer):
 class GGUFQ4_1(BaseQuantizer):
     """GGUF Q4_1: asymmetric 4-bit groups of 32; first/last layer kept at Q6_K."""
     weight_quant = _high_precision_for(GGUFQ4_1WeightQuant, GGUFQ6_KWeightQuant)
+
+
+@Registry.register(QUANTIZERS_REGISTRY, "gguf_q5_0")
+class GGUFQ5_0(BaseQuantizer):
+    """GGUF Q5_0: signed 5-bit groups of 32; first/last layer kept at Q6_K."""
+    weight_quant = _high_precision_for(GGUFQ5_0WeightQuant, GGUFQ6_KWeightQuant)
 
 
 @Registry.register(QUANTIZERS_REGISTRY, "gguf_q4_k")

@@ -225,35 +225,37 @@ class GridSearchUtils(SearchUtils):
     @classmethod
     def gen_search_space(
             cls,
-            args_dict: Dict[str, Any],
+            args_dict: Union[Dict[str, Any], List[Dict[str, Any]]],
             script_args: Namespace,
             entrypoint_parser: ArgumentParser,
             validate_fn: Callable[[Namespace, List[str]], None]) -> List[Experiment]:
-        # Generate combinations of arguments
-        args_keys, args_values = zip(*args_dict.items())
+        # Generate the union of the grids, then shuffle and slice the whole queue.
+        grids = args_dict if isinstance(args_dict, list) else [args_dict]
         # Extract the keys that are known to the argument parser
         parser_keys = set(action.dest for action in entrypoint_parser._actions)
         # Retrieve argument combinations that are valid for the entrypoint
         exp_queue = []
-        for v in itertools.product(*args_values):
-            args_dict = dict(zip(args_keys, v))
-            try:
-                # Separate the arguments that are known to the parser and the extra
-                # arguments that are used, for instance, in rotation optimization
-                args = {}
-                extra_args = []
-                for key, value in args_dict.items():
-                    if key in parser_keys:
-                        args[key] = value
-                    else:
-                        extra_args += [f"--{key.replace('_', '-')}", str(value)]
-                args = SimpleNamespace(**args)
-                # Only keep valid configurations
-                validate_fn(args, extra_args)
-                exp_queue.append((args, extra_args, args_dict))
-            except AssertionError:
-                # Invalid configuration
-                pass
+        for grid in grids:
+            args_keys, args_values = zip(*grid.items())
+            for v in itertools.product(*args_values):
+                combination = dict(zip(args_keys, v))
+                try:
+                    # Separate the arguments that are known to the parser and the extra
+                    # arguments that are used, for instance, in rotation optimization
+                    args = {}
+                    extra_args = []
+                    for key, value in combination.items():
+                        if key in parser_keys:
+                            args[key] = value
+                        else:
+                            extra_args += [f"--{key.replace('_', '-')}", str(value)]
+                    args = SimpleNamespace(**args)
+                    # Only keep valid configurations
+                    validate_fn(args, extra_args)
+                    exp_queue.append((args, extra_args, combination))
+                except AssertionError:
+                    # Invalid configuration
+                    pass
         if script_args.shuffle_seed is not None:
             random.seed(script_args.shuffle_seed)
             random.shuffle(exp_queue)
@@ -669,7 +671,8 @@ class BenchmarkUtils:
     search_utils: Type[SearchUtils] = None
 
     @classmethod
-    def standardize_args(cls, script_args: Namespace) -> Dict[str, Any]:
+    def standardize_args(cls,
+                         script_args: Namespace) -> Union[Dict[str, Any], List[Dict[str, Any]]]:
         # Read the benchmark config file and construct a full set of arguments,
         # converting between the entry point's argument space and the search's
         # config format. The generic reading of the config is owned here, while
@@ -678,10 +681,14 @@ class BenchmarkUtils:
             raise ValueError("Config file not specified")
         with open(script_args.config, 'r') as f:
             args_dict = yaml.safe_load(f)
-        # Add defaults if only a subset of keys are specified
-        for action in cls.entry_point_utils.argument_parser._actions:
-            if action.dest not in args_dict:
-                args_dict[action.dest] = cls.search_utils._default_action_handler(action)
+        if issubclass(cls.search_utils, GridSearchUtils) and 'grids' in args_dict:
+            args_dict = [{**args_dict.get('defaults', {}), **grid} for grid in args_dict['grids']]
+        grids = args_dict if isinstance(args_dict, list) else [args_dict]
+        # Add defaults if only a subset of keys are specified.
+        for grid in grids:
+            for action in cls.entry_point_utils.argument_parser._actions:
+                if action.dest not in grid:
+                    grid[action.dest] = cls.search_utils._default_action_handler(action)
         return args_dict
 
     @classmethod

@@ -160,7 +160,7 @@ def test_the_sweep_writes_the_kernel_scale():
     blocked, quad, lin = fit_inputs(layer.weight.detach().clone(), imatrix)
     optimize(layer, 'gguf-sweep', imatrix)
     scale, _ = symmetric_scale_search(blocked, quad, lin, -8, 7)
-    written = layer.quant_weight().scale.reshape(scale.shape)
+    written = layer.quant_weight()._scale.reshape(scale.shape)
     assert torch.allclose(written, scale, rtol=1e-6, atol=0.)
 
 
@@ -170,7 +170,7 @@ def test_a_positive_scale_stays_positive():
     blocked, quad, lin = fit_inputs(layer.weight.detach().clone(), imatrix)
     optimize(layer, 'gguf-sweep', imatrix)
     scale, _ = symmetric_scale_search(blocked, quad, lin, -8, 7, positive_scale=True)
-    written = layer.quant_weight().scale.reshape(scale.shape)
+    written = layer.quant_weight()._scale.reshape(scale.shape)
     assert (written > 0).all()
     assert torch.allclose(written, scale, rtol=1e-6, atol=0.)
 
@@ -193,9 +193,9 @@ def test_the_sweep_fits_the_zero_point_of_a_quantizer_with_one():
     optimize(layer, 'gguf-sweep', imatrix)
     scale, offset = affine_scale_search(blocked, quad, lin, 15)
     quant_weight = layer.quant_weight()
-    written = quant_weight.scale.reshape(scale.shape)
+    written = quant_weight._scale.reshape(scale.shape)
     assert torch.allclose(written, scale, rtol=1e-6, atol=0.)
-    written_offset = -quant_weight.zero_point.reshape(scale.shape) * written
+    written_offset = -quant_weight._zero_point.reshape(scale.shape) * written
     assert torch.allclose(written_offset, offset, rtol=1e-5, atol=1e-7)
 
 
@@ -239,14 +239,14 @@ def test_a_nested_grid_is_written_into_the_quantizer_and_exported(quantizer, sol
     expected_scale = solution.scale.reshape(N_OUT, -1)
     live = expected_scale != 0
     quant_weight = layer.quant_weight()
-    scale = quant_weight.scale.reshape(expected_scale.shape)
+    scale = quant_weight._scale.reshape(expected_scale.shape)
     assert torch.allclose(scale[live], expected_scale[live], rtol=1e-5, atol=0.)
     exported_d, exported_dmin, decoded, reconstructed = export(layer)
     assert torch.allclose(
         exported_d.reshape(solution.scale_step.shape), solution.scale_step, rtol=1e-5, atol=0.)
     if solution.offset is not None:
         expected_offset = solution.offset.reshape(expected_scale.shape)
-        offset = -quant_weight.zero_point.reshape(expected_scale.shape) * scale
+        offset = -quant_weight._zero_point.reshape(expected_scale.shape) * scale
         assert torch.allclose(offset[live], expected_offset[live], rtol=1e-5, atol=1e-7)
         assert torch.allclose(
             exported_dmin.reshape(solution.offset_step.shape),
@@ -283,7 +283,7 @@ def test_identity_covariance_ignores_the_data():
     blocked, quad, lin = fit_inputs(layer.weight.detach().clone(), torch.full((N_IN,), 0.5))
     optimize(layer, 'gguf-sweep', imatrix_for(N_IN), covariance_mode='identity')
     scale, _ = symmetric_scale_search(blocked, quad, lin, -8, 7)
-    written = layer.quant_weight().scale.reshape(scale.shape)
+    written = layer.quant_weight()._scale.reshape(scale.shape)
     assert torch.allclose(written, scale, rtol=1e-6, atol=0.)
 
 

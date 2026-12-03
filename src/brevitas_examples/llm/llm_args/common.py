@@ -354,7 +354,7 @@ def create_args_parser() -> ArgumentParser:
         choices=SCOPES,
         help='GGUF solvers: what the mean square of --grid-opt-magnitude is taken over. '
         'shared_step, the groups sharing a scale step, requires a quantizer whose scales are '
-        'quantized on a grid of their own. '
+        'quantized on a grid of their own; auto uses shared_step if available, block otherwise. '
         'Default: %(default)s.')
     parser.add_argument(
         '--grid-opt-sweep-steps',
@@ -368,6 +368,12 @@ def create_args_parser() -> ArgumentParser:
         default=None,
         help='GGUF solvers: spacing of the trial scales of a sweep. Default: the solver\'s own, '
         '0.1 without a zero-point, 0.05 with one.')
+    parser.add_argument(
+        '--grid-opt-sweep-origin',
+        type=float,
+        default=-0.9,
+        help='GGUF affine sweep: starting offset of the trial inverse scales. Default: %(default)s.'
+    )
     parser.add_argument(
         '--grid-opt-scale-placement',
         type=str,

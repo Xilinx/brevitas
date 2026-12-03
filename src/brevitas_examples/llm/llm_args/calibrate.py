@@ -134,7 +134,6 @@ class GridOptimizationArgumentParser(AlgorithmArgumentParser):
         layer_interleaved = a('group-gpxq-layer-interleaved')
         covariance_mode = a('covariance-mode')
         group_sequential = a('group-sequential')
-
         # Arguments built without argparse (e.g., benchmark sweeps) skip `choices`.
         assert objective in GRID_OPT_OBJECTIVES, \
             f"--{prefix}-objective must be one of {GRID_OPT_OBJECTIVES}, got {objective!r}."

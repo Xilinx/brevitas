@@ -100,7 +100,8 @@ def _coordinate_descent(
         codes: torch.Tensor,
         code_min: int,
         code_max: int,
-        passes: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        passes: int,
+        allow_negative_scale: bool = False) -> Tuple[torch.Tensor, torch.Tensor]:
     """Move one code at a time to the value the others imply, while the fit improves.
 
     The fit is the scale through the origin minimising the objective,
@@ -117,15 +118,17 @@ def _coordinate_descent(
             quad_i, lin_i, code_i = quad[..., i], lin[..., i], codes[..., i]
             without_lx = sumlx - lin_i * code_i
             without_l2 = suml2 - quad_i * code_i * code_i
-            usable = (without_lx > 0) & (without_l2 > 0)
-            candidate = torch.clamp(
-                torch.round(target[..., i] * _safe_divide(without_l2, without_lx)),
-                code_min,
-                code_max)
+            usable = (without_lx != 0) & (without_l2 > 0)
+            if not allow_negative_scale:
+                usable = usable & (without_lx > 0)
+            ratio = without_l2 / torch.where(usable, without_lx, torch.ones_like(without_lx))
+            candidate = torch.clamp(torch.round(target[..., i] * ratio), code_min, code_max)
             with_lx = without_lx + lin_i * candidate
             with_l2 = without_l2 + quad_i * candidate * candidate
             accept = usable & (candidate
                                != code_i) & (with_lx * with_lx * suml2 > sumlx * sumlx * with_l2)
+            if not allow_negative_scale:
+                accept = accept & (with_lx > 0)
             if not bool(accept.any()):
                 continue
             changed = True
@@ -160,11 +163,10 @@ def symmetric_scale_search(
     """Weighted least-squares scale through the origin, refined by a sweep of trial
     scales.
 
-    Codes are rounded at the absmax scale, the scale refit to the minimiser of the
-    objective, s = sum(lin * l) / sum(quad * l^2), and then 2 * n_trials trial
-    inverse scales are tried around the absmax one, the bound moved by
-    trial_step * i, each refit in turn. The trial that maximises sumlx^2 / suml2,
-    which minimises the objective of its refit, wins.
+    Starting from absmax, 2 * n_trials + 1 trial inverse scales are tried, with
+    the bound moved by trial_step * i. Each trial's codes are refit by weighted
+    least squares. Score the actual codes after rounding at the refitted scale,
+    retaining the best feasible reconstruction including the absmax seed.
 
     Returns (scale, codes).
     """
@@ -174,18 +176,28 @@ def symmetric_scale_search(
         codes = torch.clamp(torch.round(inverse.unsqueeze(-1) * x), code_min, code_max)
         return codes, (lin * codes).sum(-1), (quad * codes * codes).sum(-1)
 
-    codes, sumlx, suml2 = fit(inverse_at(0.))
-    scale = _safe_divide(sumlx, suml2)
-    best = scale * sumlx
+    # Score actual re-quantized weights, not the trial codes after their scale is
+    # refitted: refitting can move a weight across a rounding boundary.
+    def score(scale):
+        safe_scale = torch.where(scale != 0, scale, torch.ones_like(scale))
+        codes = torch.clamp(torch.round(x / safe_scale.unsqueeze(-1)), code_min, code_max)
+        reconstructed = scale.unsqueeze(-1) * codes
+        error = (quad * reconstructed * reconstructed - 2 * lin * reconstructed).sum(-1)
+        return codes, error
+
+    seed_inverse = inverse_at(0.)
+    scale = 1. / seed_inverse
+    codes, best = score(scale)
     for trial in range(-n_trials, n_trials + 1):
-        if trial == 0:
-            continue
         trial_codes, trial_sumlx, trial_suml2 = fit(inverse_at(trial_step * trial))
-        accept = (trial_suml2 > 0) & (trial_sumlx * trial_sumlx > best * trial_suml2)
         trial_scale = _safe_divide(trial_sumlx, trial_suml2)
+        trial_codes, trial_error = score(trial_scale)
+        accept = ((trial_suml2 > 0) & torch.isfinite(trial_scale) & (trial_scale != 0) &
+                  ((trial_scale > 0) if positive_scale else torch.ones_like(empty)) &
+                  (trial_error < best))
         codes = torch.where(accept.unsqueeze(-1), trial_codes, codes)
         scale = torch.where(accept, trial_scale, scale)
-        best = torch.where(accept, trial_scale * trial_sumlx, best)
+        best = torch.where(accept, trial_error, best)
     scale = torch.where(empty, torch.zeros_like(scale), scale)
     codes = torch.where(empty.unsqueeze(-1), torch.zeros_like(codes), codes)
     return scale, codes
@@ -207,8 +219,23 @@ def symmetric_descent_search(
     Typically used with every element weighed by its own square, i.e. quad = x^2.
     """
     inverse_at, empty = _absmax_inverse_scale(x, code_min, code_max, positive_scale)
-    codes = torch.clamp(torch.round(inverse_at(0.).unsqueeze(-1) * x), code_min, code_max)
-    scale, _ = _coordinate_descent(quad, lin, codes, code_min, code_max, passes)
+    inverse = inverse_at(0.)
+    codes = torch.clamp(torch.round(inverse.unsqueeze(-1) * x), code_min, code_max)
+    candidate, _ = _coordinate_descent(
+        quad, lin, codes, code_min, code_max, passes, allow_negative_scale=not positive_scale)
+    seed = 1. / inverse
+
+    def error(scale):
+        safe_scale = torch.where(scale != 0, scale, torch.ones_like(scale))
+        actual_codes = torch.clamp(torch.round(x / safe_scale.unsqueeze(-1)), code_min, code_max)
+        reconstructed = scale.unsqueeze(-1) * actual_codes
+        return (quad * reconstructed.square() - 2 * lin * reconstructed).sum(-1)
+
+    accept = (
+        torch.isfinite(candidate) & (candidate != 0) &
+        ((candidate > 0) if positive_scale else torch.ones_like(empty)) &
+        (error(candidate) < error(seed)))
+    scale = torch.where(accept, candidate, seed)
     return torch.where(empty, torch.zeros_like(scale), scale)
 
 
@@ -238,7 +265,7 @@ def affine_scale_search(
     For fixed codes, the scale and the offset solve the 2x2 system that minimises
     the objective. Codes are rounded at n_steps + 1 trial inverse scales
     `(origin + trial_step * i + nmax) / (max - offset)`, each pair refit, and the
-    pair with the lowest objective wins. The offset is kept non-positive
+    pair with the lowest actual re-quantized objective wins. The offset is kept non-positive
     throughout: a trial whose refit offset is positive falls back to the fit
     through the origin.
 
@@ -264,7 +291,8 @@ def affine_scale_search(
     codes = torch.clamp(torch.round((x - offset.unsqueeze(-1)) / scale.unsqueeze(-1)), 0, nmax)
     best = objective(scale, offset, codes)
     for trial in range(n_steps + 1):
-        inverse = (origin + trial_step * trial + nmax) / span(offset)
+        denominator = span(offset)
+        inverse = torch.full_like(denominator, origin + trial_step * trial + nmax) / denominator
         v = inverse.unsqueeze(-1) * (x - offset.unsqueeze(-1))
         trial_codes = torch.where(v > 0, torch.round(torch.clamp(v, max=nmax)), torch.zeros_like(v))
         sum_l = (quad * trial_codes).sum(-1)
@@ -276,8 +304,12 @@ def affine_scale_search(
         through_origin = trial_offset > 0
         trial_scale = torch.where(through_origin, _safe_divide(sum_xl, sum_l2), trial_scale)
         trial_offset = torch.where(through_origin, torch.zeros_like(trial_offset), trial_offset)
-        trial_objective = objective(trial_scale, trial_offset, trial_codes)
-        accept = (det > 0) & (trial_objective < best)
+        safe_scale = torch.where(trial_scale > 0, trial_scale, torch.ones_like(trial_scale))
+        actual_codes = torch.clamp(
+            torch.round((x - trial_offset.unsqueeze(-1)) / safe_scale.unsqueeze(-1)), 0, nmax)
+        trial_objective = objective(trial_scale, trial_offset, actual_codes)
+        accept = ((det > 0) & (trial_scale > 0) & torch.isfinite(trial_scale) &
+                  torch.isfinite(trial_offset) & (trial_objective < best))
         scale = torch.where(accept, trial_scale, scale)
         offset = torch.where(accept, trial_offset, offset)
         best = torch.where(accept, trial_objective, best)

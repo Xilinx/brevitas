@@ -110,20 +110,34 @@ def accumulate_covariance(
         nsamples: int,
         inp: torch.Tensor,
         other_inp: Optional[torch.Tensor] = None,
-        buffer: Optional[torch.Tensor] = None) -> int:
+        buffer: Optional[torch.Tensor] = None,
+        *,
+        diagonal: bool = False) -> int:
     """Add a batch of layer inputs to a running covariance estimate, in place.
 
     covariance holds the mean of 2 x y^T over the nsamples samples seen so far, where x
     are the samples of inp and y those of other_inp, or of inp again when other_inp is
     None. Both are in the [groups, in_features, batch] layout of process_layer_input.
-    If buffer is given, the batch contribution is copied into it before it is added,
-    e.g. to move it through pinned memory when covariance lives on the CPU.
+    With diagonal=True, covariance holds only the diagonal, shape [groups, in_features],
+    and the update is computed without forming the full matrix. Otherwise its shape is
+    [groups, in_features, in_features]. If buffer is given, it receives the batch
+    update before it is added, e.g. to move it through pinned memory when covariance
+    lives on the CPU. It must have the same shape as covariance.
 
     Returns the updated number of samples.
     """
     batch_size = inp.shape[-1]
     covariance *= nsamples / (nsamples + batch_size)
     nsamples += batch_size
+    if diagonal:
+        inp = inp.to(covariance.dtype)
+        other_inp = inp if other_inp is None else other_inp.to(covariance.dtype)
+        update = (inp * other_inp).sum(dim=-1)
+        if buffer is not None:
+            buffer.copy_(update)
+            update = buffer
+        covariance.add_(update, alpha=2. / nsamples)
+        return nsamples
     inp = math.sqrt(2 / nsamples) * inp.to(covariance.dtype)
     if other_inp is None:
         other_inp = inp

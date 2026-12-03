@@ -11,6 +11,7 @@ encoders in :mod:`brevitas_examples.llm.gguf_export.quant` without any loss:
 * ``GGUFQ8_0WeightQuant`` -- blocks of 32, signed 8-bit, single fp16 group scale.
 * ``GGUFQ4_1WeightQuant`` -- blocks of 32, unsigned 4-bit, fp16 scale + fp16 min.
 * ``GGUFQ4_0WeightQuant`` -- blocks of 32, signed 4-bit, single fp16 group scale.
+* ``GGUFQ5_0WeightQuant`` -- blocks of 32, signed 5-bit, single fp16 group scale.
 
 * ``GGUFQ6_KWeightQuant`` -- super-blocks of 256 (16 sub-blocks of 16), signed
   6-bit, symmetric, with 8-bit signed sub-block scales each scaled by a single
@@ -128,6 +129,7 @@ class GGUFQ4_1WeightQuant(_GGUFBaseQuantMixin, ShiftedUint8WeightPerChannelFloat
     group_size = QK
     bit_width = 4
     zero_point_impl = ParameterFromStatsFromParameterZeroPoint
+    quantize_zero_point = False
 
 
 class GGUFQ4_0WeightQuant(_GGUFBaseQuantMixin, Int8WeightPerChannelFloat):
@@ -135,6 +137,14 @@ class GGUFQ4_0WeightQuant(_GGUFBaseQuantMixin, Int8WeightPerChannelFloat):
     gguf_qtype = gguf.GGMLQuantizationType.Q4_0
     group_size = QK
     bit_width = 4
+    restrict_scaling_type = RestrictValueType.SIGNED_FP
+    scaling_stats_op = StatsOp.SIGNED_MAX
+
+
+class GGUFQ5_0WeightQuant(GGUFQ4_0WeightQuant):
+    """Signed 5-bit group quantizer with one signed fp16 scale per block."""
+    gguf_qtype = gguf.GGMLQuantizationType.Q5_0
+    bit_width = 5
 
 
 class _GGUFCachedQuantRestrictValue(QuantRestrictValue):

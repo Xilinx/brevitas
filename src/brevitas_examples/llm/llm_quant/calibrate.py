@@ -12,6 +12,7 @@ from tqdm import tqdm
 from brevitas.graph.calibrate import calibration_mode
 from brevitas.graph.calibrate import quantization_status_manager
 from brevitas.graph.grid_optimization import grid_optimization_mode
+from brevitas.utils.python_utils import recurse_getattr
 from brevitas_examples.llm.llm_quant.gpxq import _block_optimization
 from brevitas_examples.llm.llm_quant.gpxq import _calibrate_model
 
@@ -93,7 +94,19 @@ def _solver_kwargs(args: Namespace) -> dict:
         'magnitude_scope': args.grid_opt_magnitude_scope,
         'sweep_steps': args.grid_opt_sweep_steps,
         'sweep_step': args.grid_opt_sweep_step,
+        'sweep_origin': args.grid_opt_sweep_origin,
         'scale_placement': args.grid_opt_scale_placement,}
+
+
+class _OutsideBlocksGridOptimizationMode(grid_optimization_mode):
+    """Optimize eligible modules outside the transformer blocks, including lm_head."""
+
+    def __init__(self, model, *, excluded_module_ids, **kwargs):
+        self.excluded_module_ids = excluded_module_ids
+        super().__init__(model, **kwargs)
+
+    def _is_module_supported(self, module):
+        return (id(module) not in self.excluded_module_ids and super()._is_module_supported(module))
 
 
 @torch.no_grad()
@@ -118,15 +131,25 @@ def apply_grid_optimization(
         'solver_kwargs': _solver_kwargs(args),}
 
     if args.gpxq_block_name is not None:
+        blocks = recurse_getattr(model, args.gpxq_block_name)
+        excluded_module_ids = {id(module) for block in blocks for module in block.modules()}
         _block_optimization(
             model,
             dataloader,
             args.gpxq_block_name,
             grid_optimization_mode,
             context_manager_kwargs,
-            # As for GPFQ / Qronos, the cached float inputs are reset to the quantized
-            # ones after every block.
-            reset_float_cache_every=1,
+            # Standalone mismatched optimization must retain its float reference.
+            reset_float_cache_every=None,
+            pass_managers=pass_managers)
+        # The block driver never visits final normalization / output modules. Reuse
+        # the whole-model driver for eligible modules outside the blocks; it stops
+        # at each such module and leaves the already optimized blocks untouched.
+        _calibrate_model(
+            model,
+            dataloader,
+            _OutsideBlocksGridOptimizationMode, {
+                **context_manager_kwargs, 'excluded_module_ids': excluded_module_ids},
             pass_managers=pass_managers)
     else:
         _calibrate_model(

@@ -56,6 +56,7 @@ Llama 3.1 8B recipe plugin uses the base quant type for the token embedding and 
 | `gguf_q8_0` | Q8_0 | Uniform |
 | `gguf_q6_k` | Q6_K | Uniform |
 | `gguf_q5_k` | Q5_K | `token_embd` and `output` use Q6_K. This matches the `Q5_K_S` recipe from `llama-quantize`. |
+| `gguf_q5_0` | Q5_0 | Signed per-block scales; `token_embd` and `output` use Q6_K. |
 | `gguf_q4_k` | Q4_K | `token_embd` and `output` use Q6_K. |
 | `gguf_q4_1` | Q4_1 | `token_embd` and `output` use Q6_K. |
 | `gguf_q4_0` | Q4_0 | `token_embd` and `output` use Q6_K. |

@@ -198,9 +198,9 @@ def test_standalone_accumulates_h_and_g():
     X = torch.cat(float_inputs).double()
     N = X.shape[0]
     assert current_layer.layer_names == {'layer'}
-    assert torch.allclose(grid_optimizer.H[0], 2 / N * X_tilde.T @ X_tilde)
+    assert torch.allclose(grid_optimizer.H[0], (2 / N * X_tilde.T @ X_tilde).diagonal())
     # G is in the layout the solvers expect, X_tilde^T X.
-    assert torch.allclose(grid_optimizer.G[0], 2 / N * X_tilde.T @ X)
+    assert torch.allclose(grid_optimizer.G[0], (2 / N * X_tilde.T @ X).diagonal())
 
 
 # -----------------------------------------------------------------------------
@@ -273,7 +273,7 @@ def test_standalone_with_input_quantization_fits_the_quantized_inputs():
         grid_optimizer.update_batch(layer, (x,), LayerHandler())
     X_tilde = layer.input_quant(x).value.double()
     assert not torch.allclose(X_tilde, x.double())
-    assert torch.allclose(grid_optimizer.H[0], 2 / 5 * X_tilde.T @ X_tilde)
+    assert torch.allclose(grid_optimizer.H[0], (2 / 5 * X_tilde.T @ X_tilde).diagonal())
 
     with torch.no_grad():
         grid_optimizer.single_layer_update()

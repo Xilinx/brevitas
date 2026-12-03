@@ -79,7 +79,7 @@ from brevitas_examples.llm.gguf_export.search.objective import objective_weights
 __all__ = ["SCALE_PLACEMENTS"]
 
 # How the scales of a layer with a nested scale grid are placed on it: by their
-# largest magnitude alone, or by a weighted sweep around it.
+# largest magnitude alone, or by comparing it to a weighted sweep around it.
 SCALE_PLACEMENTS = ('absmax', 'sweep')
 
 
@@ -108,6 +108,18 @@ class _GgufSolverFamily(ScaleSolverFamily):
 
     # Whether the search can fit a zero-point, for a quantizer with one.
     fits_zero_point: bool = True
+    uses_magnitude: bool = True
+
+    @classmethod
+    def check_options(cls, layer: nn.Module, options: dict) -> Optional[str]:
+        """Check layer-dependent settings before the calibration loop begins."""
+        if (cls.uses_magnitude and options.get('magnitude_scope', 'row') == 'shared_step' and
+                options.get('magnitude', 'rms_quad') in ('rms_quad', 'rms_plus_abs') and
+                _get_scale_quant_grid(layer) is None):
+            return (
+                "magnitude scope shared_step needs nested scales; use auto or block "
+                "for a flat quantizer")
+        return None
 
     @classmethod
     def _fit(
@@ -120,7 +132,8 @@ class _GgufSolverFamily(ScaleSolverFamily):
             fit_zero_point: bool,
             positive_scale: bool,
             sweep_steps: Optional[int],
-            sweep_step: Optional[float]) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+            sweep_step: Optional[float],
+            sweep_origin: float) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Fit every block of x. Returns (scale, offset or None), the offset being
         the zero-point in weight units (see ScaleSolution)."""
         raise NotImplementedError
@@ -175,6 +188,7 @@ class _GgufSolverFamily(ScaleSolverFamily):
             magnitude_scope: str = 'row',
             sweep_steps: Optional[int] = None,
             sweep_step: Optional[float] = None,
+            sweep_origin: float = -0.9,
             scale_placement: str = 'sweep',
             **kwargs) -> ScaleSolution:
         if scale_placement not in SCALE_PLACEMENTS:
@@ -187,23 +201,61 @@ class _GgufSolverFamily(ScaleSolverFamily):
         if scale_quant_grid is not None:
             shape = (rows, -1, scale_quant_grid.groups_per_step, block)
             x, b, h = w.reshape(shape), b.reshape(shape), h.reshape(shape[1:])
-        quad, lin = objective_weights(x, b, h, magnitude, magnitude_factor, magnitude_scope)
+        if not cls.uses_magnitude and (scale_quant_grid is None or scale_placement == 'absmax'):
+            # With flat scales or absmax placement, minmax ignores the objective;
+            # its magnitude scope is immaterial to the layer.
+            quad, lin = h.expand_as(x), b
+        else:
+            quad, lin = objective_weights(x, b, h, magnitude, magnitude_factor, magnitude_scope)
         scale, offset = cls._fit(
             x, quad, lin, code_min, code_max, fit_zero_point, not allow_negative_s,
-            sweep_steps, sweep_step)
+            sweep_steps, sweep_step, sweep_origin)
         if scale_quant_grid is None:
             return ScaleSolution(scale=scale, offset=offset)
 
-        # The placement of a group's scale is weighed by the total weight of its fit.
+        # Compare feasible nested-grid reconstructions after placement. A weighted
+        # fit to the scales is only a surrogate for the weight objective.
         group_weights = quad.sum(-1)
-        scale_step, scale_codes = _place(scale, group_weights, scale_quant_grid, scale_placement)
-        scale = scale_step.unsqueeze(-1) * scale_codes
-        offset_step = None
-        if offset is not None:
-            # The offsets are non-positive and placed by their magnitude.
-            offset_step, offset_codes = _place(
-                -offset, group_weights, zero_point_quant_grid, scale_placement)
-            offset = -offset_step.unsqueeze(-1) * offset_codes
+        placements = ('absmax', 'sweep') if scale_placement == 'sweep' else ('absmax',)
+        scale_candidates = [_place(scale, group_weights, scale_quant_grid, p) for p in placements]
+        offset_candidates = ([
+            _place(-offset, group_weights, zero_point_quant_grid, p) for p in placements]
+                             if offset is not None else [(None, None)])
+        best = None
+        for candidate_step, candidate_codes in scale_candidates:
+            candidate_scale = candidate_step.unsqueeze(-1) * candidate_codes
+            for candidate_offset_step, candidate_offset_codes in offset_candidates:
+                candidate_offset = (
+                    None if candidate_offset_step is None else
+                    -candidate_offset_step.unsqueeze(-1) * candidate_offset_codes)
+                safe_scale = torch.where(
+                    candidate_scale != 0, candidate_scale, torch.ones_like(candidate_scale))
+                if candidate_offset is None:
+                    codes = torch.clamp(
+                        torch.round(x / safe_scale.unsqueeze(-1)), code_min, code_max)
+                    reconstructed = candidate_scale.unsqueeze(-1) * codes
+                else:
+                    codes = torch.clamp(
+                        torch.round(
+                            (x - candidate_offset.unsqueeze(-1)) / safe_scale.unsqueeze(-1)),
+                        0,
+                        code_max - code_min)
+                    reconstructed = (
+                        candidate_scale.unsqueeze(-1) * codes + candidate_offset.unsqueeze(-1))
+                error = (quad * reconstructed.square() - 2 * lin * reconstructed).sum((-1, -2))
+                if best is None:
+                    best, scale_step, scale, offset_step, selected_offset = (
+                        error, candidate_step, candidate_scale, candidate_offset_step, candidate_offset)
+                else:
+                    accept = error < best
+                    best = torch.where(accept, error, best)
+                    scale_step = torch.where(accept, candidate_step, scale_step)
+                    scale = torch.where(accept.unsqueeze(-1), candidate_scale, scale)
+                    if candidate_offset is not None:
+                        offset_step = torch.where(accept, candidate_offset_step, offset_step)
+                        selected_offset = torch.where(
+                            accept.unsqueeze(-1), candidate_offset, selected_offset)
+        offset = selected_offset
         return ScaleSolution(
             scale=scale, offset=offset, scale_step=scale_step, offset_step=offset_step)
 
@@ -212,6 +264,7 @@ class _GgufSolverFamily(ScaleSolverFamily):
 class GgufMinMaxSolverFamily(_GgufSolverFamily):
     """No search: the absmax scale of a block, or its min-max scale and zero-point
     for a quantizer with a zero-point."""
+    uses_magnitude = False
 
     @classmethod
     def _fit(cls, x, quad, lin, code_min, code_max, fit_zero_point, positive_scale, *args):
@@ -238,7 +291,8 @@ class GgufSweepSolverFamily(_GgufSolverFamily):
             fit_zero_point,
             positive_scale,
             sweep_steps,
-            sweep_step):
+            sweep_step,
+            sweep_origin):
         if fit_zero_point:
             return affine_scale_search(
                 x,
@@ -246,7 +300,8 @@ class GgufSweepSolverFamily(_GgufSolverFamily):
                 lin,
                 code_max - code_min,
                 n_steps=36 if sweep_steps is None else sweep_steps,
-                trial_step=0.05 if sweep_step is None else sweep_step)
+                trial_step=0.05 if sweep_step is None else sweep_step,
+                origin=sweep_origin)
         scale, _ = symmetric_scale_search(
             x,
             quad,
