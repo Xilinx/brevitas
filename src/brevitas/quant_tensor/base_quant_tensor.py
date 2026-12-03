@@ -420,13 +420,13 @@ class IntMixin:
             raise RuntimeError("Signs are different")
 
     def view(self, *args, **kwargs):
-        return self.set(value=self.value.view(*args, **kwargs))
+        return self._layout_op(Tensor.view, *args, **kwargs)
 
     def reshape(self, *args, **kwargs):
-        return self.set(value=self.value.reshape(*args, **kwargs))
+        return self._layout_op(Tensor.reshape, *args, **kwargs)
 
     def flatten(self, *args, **kwargs):
-        return self.set(value=self.value.flatten(*args, **kwargs))
+        return self._layout_op(Tensor.flatten, *args, **kwargs)
 
     def transpose(self, *args, **kwargs):
         value = self.value.transpose(*args, **kwargs)
@@ -571,13 +571,13 @@ class FloatMixin:
             raise RuntimeError("Signs are different")
 
     def view(self, *args, **kwargs):
-        return self.set(value=self.value.view(*args, **kwargs))
+        return self._layout_op(Tensor.view, *args, **kwargs)
 
     def reshape(self, *args, **kwargs):
-        return self.set(value=self.value.reshape(*args, **kwargs))
+        return self._layout_op(Tensor.reshape, *args, **kwargs)
 
     def flatten(self, *args, **kwargs):
-        return self.set(value=self.value.flatten(*args, **kwargs))
+        return self._layout_op(Tensor.flatten, *args, **kwargs)
 
     def transpose(self, *args, **kwargs):
         value = self.value.transpose(*args, **kwargs)
