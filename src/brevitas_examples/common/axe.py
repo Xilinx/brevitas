@@ -25,7 +25,7 @@ from brevitas.graph.gpfq import GPFQ
 from brevitas.graph.gpfq import gpfq_mode
 from brevitas.graph.gptq import GPTQ
 from brevitas.graph.gptq import gptq_mode
-from brevitas.graph.gpxq import materialize_layer_params
+from brevitas.graph.gpxq import GPxQ
 from brevitas.graph.gpxq import SUPPORTED_CONV_OP
 from brevitas.graph.utils import is_conv_transposed
 from brevitas.utils.quant_utils import _CachedIO
@@ -258,7 +258,7 @@ class A2GPTQ(AXEMixin, GPTQ):
             dtype=dtype)
         AXEMixin.__init__(self, max_accumulator_bit_width, max_accumulator_tile_size)
 
-    @materialize_layer_params
+    @GPxQ.materialize_layer_params
     def single_layer_update(self, percdamp=0.01, c=1e4):
         assert not self.layer.weight_quant.requires_quant_input, \
             "Error: GPTQ does not support weight quantizers that require quantized inputs."
@@ -435,7 +435,7 @@ class A2GPFQ(AXEMixin, GPFQ):
             dtype=dtype)
         AXEMixin.__init__(self, max_accumulator_bit_width, max_accumulator_tile_size)
 
-    @materialize_layer_params
+    @GPxQ.materialize_layer_params
     def single_layer_update(self):
         assert not self.layer.weight_quant.requires_quant_input, \
             "Error: GPFQ does not support weight quantizers that require quantized inputs."

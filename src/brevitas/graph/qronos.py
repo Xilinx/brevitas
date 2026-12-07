@@ -14,7 +14,7 @@ except:
 import warnings
 
 from brevitas.graph.gpfq import GPFQ
-from brevitas.graph.gpxq import materialize_layer_params
+from brevitas.graph.gpxq import GPxQ
 from brevitas.graph.gpxq import SUPPORTED_CONV_OP
 from brevitas.graph.utils import is_conv_transposed
 from brevitas.graph.utils import power_iteration
@@ -98,7 +98,7 @@ class Qronos(GPFQ):
             current_layer.forward_count = 0
             raise StopFwdException
 
-    @materialize_layer_params
+    @GPxQ.materialize_layer_params
     def single_layer_update(self, beta: int = 1e4):
         assert not self.layer.weight_quant.requires_quant_input, \
             "Error: Qronos does not support weight quantizers that require metadata from input quantizers."

@@ -13,7 +13,6 @@ import torch.nn as nn
 
 from brevitas.graph.gpxq import GPxQ
 from brevitas.graph.gpxq import gpxq_mode
-from brevitas.graph.gpxq import materialize_layer_params
 from brevitas.graph.gpxq import SUPPORTED_CONV_OP
 from brevitas.graph.utils import is_conv_transposed
 from brevitas.utils.torch_utils import StopFwdException
@@ -105,7 +104,7 @@ class GPFQ(GPxQ):
             current_layer.forward_count = 0
             raise StopFwdException
 
-    @materialize_layer_params
+    @GPxQ.materialize_layer_params
     def single_layer_update(self):
         assert not self.layer.weight_quant.requires_quant_input, \
             "Error: GPFQ does not support weight quantizers that require metadata from input quantizers."

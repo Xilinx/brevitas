@@ -36,7 +36,6 @@ import torch.nn as nn
 from brevitas.graph.calibrate import quantization_status_manager
 from brevitas.graph.calibrate import QuantizationStatusManager
 from brevitas.graph.gptq import GPTQ
-from brevitas.graph.gpxq import materialize_layer_params
 from brevitas.graph.gpxq import process_layer_input
 from brevitas.graph.layerwise_hook import layerwise_hook_mode
 from brevitas.graph.piso.solvers import SCALE_SOLVER_REGISTRY
@@ -51,6 +50,7 @@ from brevitas.graph.piso.utils import _set_base_scale
 from brevitas.graph.piso.utils import compute_group_importance_permutation
 from brevitas.graph.qronos import Qronos
 from brevitas.graph.utils import is_quant_module
+from brevitas.utils.torch_utils import materialized_params
 from brevitas.utils.torch_utils import StopFwdException
 
 # How the solver uses the Hessian H (and G): 'dense' keeps the full matrices
@@ -402,7 +402,7 @@ class ScaleOptimizerGroupInterleaved(ScaleOptimizer):
         map a column index to its group. Must be paired with clear_scale_optimizer_params.
 
         Expects layer's params to be materialized already: GPTQ and Qronos materialize
-        them for their whole single_layer_update (materialize_layer_params).
+        them for their whole single_layer_update (GPxQ.materialize_layer_params).
         """
         if self._params_initialized:
             raise RuntimeError(
@@ -648,9 +648,9 @@ class PiSOLayerHandler():
         if not self.single_forward:
             raise StopFwdException
 
-    @materialize_layer_params
     def single_layer_update(self):
-        self.scale_optimizer.single_layer_update(layer=self.layer, H=self.H, G=self.G)
+        with materialized_params(self.layer):
+            self.scale_optimizer.single_layer_update(layer=self.layer, H=self.H, G=self.G)
         del self.H
         if self.scale_optimizer.cross_act_objective:
             del self.G

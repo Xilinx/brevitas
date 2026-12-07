@@ -30,18 +30,6 @@ SUPPORTED_CONV_OP = (
     nn.Conv1d, nn.Conv2d, nn.Conv3d, nn.ConvTranspose1d, nn.ConvTranspose2d, nn.ConvTranspose3d)
 
 
-def materialize_layer_params(single_layer_update):
-    """Decorator for `single_layer_update`: keep the parameters of `self.layer` materialized for the
-    whole update if the layer is offloaded with accelerate (see `materialized_params`)."""
-
-    @wraps(single_layer_update)
-    def wrapper(self, *args, **kwargs):
-        with materialized_params(self.layer):
-            return single_layer_update(self, *args, **kwargs)
-
-    return wrapper
-
-
 def process_layer_input(
         layer: nn.Module,
         inp,
@@ -201,6 +189,18 @@ class gpxq_mode(layerwise_hook_mode):
 
 
 class GPxQ(ABC):
+
+    @staticmethod
+    def materialize_layer_params(single_layer_update):
+        """Decorator for `single_layer_update`: keep the parameters of `self.layer` materialized for
+        the whole update if the layer is offloaded with accelerate (see `materialized_params`)."""
+
+        @wraps(single_layer_update)
+        def wrapper(self, *args, **kwargs):
+            with materialized_params(self.layer):
+                return single_layer_update(self, *args, **kwargs)
+
+        return wrapper
 
     def __init__(
             self,
