@@ -393,8 +393,10 @@ def create_args_parser() -> ArgumentParser:
         default=False,
         help="Enable the training / fine-tuning pipeline. When used with "
         "--rotation, rotation matrices are parametrized and optimized. "
-        "When used without --rotation, a custom trainer plugin can "
-        "fine-tune all model weights (default: %(default)s).",
+        "When used without --rotation, all trainable model weights are "
+        "fine-tuned with the built-in GeneralizedTrainer and the default "
+        "HuggingFace optimizer, unless --custom-trainer selects a plugin "
+        "(default: %(default)s).",
     )
     parser.add_argument(
         "--optimize-rotations",

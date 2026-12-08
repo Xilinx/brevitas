@@ -8,12 +8,14 @@ import os
 import platform
 import shutil
 import tempfile
+from types import SimpleNamespace
 from typing import Callable
 from typing import Dict
 from typing import List
 from typing import Optional
 from typing import Tuple
 from unittest.mock import patch
+import warnings
 
 from datasets import Dataset
 import onnx
@@ -22,6 +24,7 @@ import pytest
 import pytest_cases
 import torch
 from torch import nn
+import torch.nn.utils.parametrize as parametrize
 import transformers
 
 from brevitas import config
@@ -29,14 +32,19 @@ from brevitas import torch_version
 from brevitas.graph.equalize import _compute_rotations
 from brevitas.graph.equalize import Region
 from brevitas.utils.parametrization_utils import extract_trainable_rotation_matrices
+from brevitas.utils.parametrization_utils import RotationWeightParametrization
 from brevitas.utils.python_utils import Registry
 from brevitas_examples.common.generative.quantizers import BaseQuantizer
 from brevitas_examples.common.generative.quantizers import QUANTIZERS_REGISTRY
 from brevitas_examples.llm.llm_args import create_args_parser
 from brevitas_examples.llm.llm_args import dynamo_required
+from brevitas_examples.llm.llm_quant import rotation_optimization
 from brevitas_examples.llm.llm_quant.ln_affine_merge import rmsnorm_patch
 from brevitas_examples.llm.llm_quant.parse_utils import parse_custom_trainer
+from brevitas_examples.llm.llm_quant.rotation_optimization import _resolve_trainer_cls
+from brevitas_examples.llm.llm_quant.rotation_optimization import apply_fine_tuning
 from brevitas_examples.llm.llm_quant.rotation_optimization import parse_rotation_optimization_args
+from brevitas_examples.llm.llm_quant.rotation_optimization import RotationTrainer
 from brevitas_examples.llm.llm_quant.trainer_utils import _build_optimizers_from_configs
 from brevitas_examples.llm.llm_quant.trainer_utils import GeneralizedTrainer
 from brevitas_examples.llm.llm_quant.trainer_utils import TRAINER_REGISTRY
@@ -411,6 +419,72 @@ class TestTwoGroupOptimizerTrainer:
         assert all(id(p) not in q_ids for p in group1_params)
 
 
+class _StopBeforeTraining(Exception):
+    pass
+
+
+def _matmul_rotation(tensor, rot_mat, K):
+    return tensor @ rot_mat
+
+
+@pytest.mark.llm
+class TestResolveTrainerCls:
+    """Tests for the default trainer selection in ``apply_fine_tuning``."""
+
+    _FALLBACK_WARNING = "No custom trainer was provided and no trainable rotation matrices"
+
+    def _rotated_model(self):
+        model = _TwoGroupToyModel()
+        parametrize.register_parametrization(
+            module=model.q_proj,
+            tensor_name="weight",
+            parametrization=RotationWeightParametrization(
+                rot_mat=nn.Parameter(torch.eye(4)),
+                rot_func=_matmul_rotation,
+                axis=1,
+                K=None,
+            ))
+        return model
+
+    def _fine_tune(self, model, max_steps):
+        model.config = SimpleNamespace()
+        apply_fine_tuning(
+            model=model,
+            tokenizer=None,
+            train_dataset=None,
+            collate_fn=None,
+            extra_args=["--max_steps", str(max_steps)])
+
+    def test_no_rotations_defaults_to_generalized_trainer(self):
+        assert _resolve_trainer_cls(_TwoGroupToyModel(), None) is GeneralizedTrainer
+
+    def test_trainable_rotations_default_to_rotation_trainer(self):
+        assert _resolve_trainer_cls(self._rotated_model(), None) is RotationTrainer
+
+    def test_explicit_trainer_is_kept(self):
+        parse_custom_trainer(_LLM_PLUGIN_SPEC)
+        trainer_cls = TRAINER_REGISTRY.get("two_group_optimizer_trainer")
+        assert _resolve_trainer_cls(self._rotated_model(), trainer_cls) is trainer_cls
+
+    def test_fallback_warns_when_training(self, monkeypatch):
+
+        def stop(model):
+            raise _StopBeforeTraining
+
+        # Stop right after the warning, before any optimizer is built.
+        monkeypatch.setattr(rotation_optimization, "remove_hooks", stop)
+        with pytest.warns(UserWarning, match=self._FALLBACK_WARNING):
+            with pytest.raises(_StopBeforeTraining):
+                self._fine_tune(_TwoGroupToyModel(), max_steps=1)
+
+    def test_fallback_silent_when_skipping_training(self):
+        # max_steps=0 is what --load-checkpoint uses to skip training.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            self._fine_tune(_TwoGroupToyModel(), max_steps=0)
+        assert not any(self._FALLBACK_WARNING in str(w.message) for w in caught)
+
+
 @pytest_cases.fixture(
     ids=[
         "mistral-kv-quant-fx-sdpa",
@@ -613,6 +687,46 @@ def test_small_models_rotation_dtype(default_run_args, main):
     with patch('brevitas_examples.llm.main.apply_fine_tuning', record_rotation_dtypes):
         main(args)
     assert rotation_dtypes == {torch.bfloat16}
+
+
+@pytest.mark.llm
+@pytest_cases.parametrize("use_distillation_loss", [False, True], ids=["ce", "distillation"])
+def test_small_models_fine_tune_default_trainer(default_run_args, main, use_distillation_loss):
+    # Without --rotation and --custom-trainer, all model parameters are fine-tuned
+    # with GeneralizedTrainer and the HuggingFace Trainer's default optimizer.
+    args = default_run_args
+    args.update(
+        model="hf-internal-testing/tiny-random-LlamaForCausalLM",
+        eval=False,
+        act_calibration=False,
+        weight_bit_width=4,
+        input_bit_width=None,
+        fine_tune=True,
+        nsamples_rot_calibration=2)
+    extra_args = [
+        "--max_steps", "2", "--per_device_train_batch_size", "1", "--learning_rate", "1e-3"]
+    if use_distillation_loss:
+        extra_args += ["--use_distillation_loss", "True", "--gamma", "0.0"]
+    trainers = []
+    train = GeneralizedTrainer.train
+
+    def record_trainer(self, *args, **kwargs):
+        trainers.append(self)
+        return train(self, *args, **kwargs)
+
+    with patch.object(GeneralizedTrainer, "train", record_trainer):
+        with pytest.warns(UserWarning, match="No custom trainer was provided"):
+            main(args, extra_args)
+    trainer, = trainers
+    assert type(trainer) is GeneralizedTrainer
+    assert trainer.state.global_step == 2
+    # Unwrap accelerate's AcceleratedOptimizer, if present
+    optimizer = getattr(trainer.optimizer, "optimizer", trainer.optimizer)
+    assert type(optimizer) is torch.optim.AdamW
+    # No parameter was frozen before building the default optimizer
+    optimized_params = {id(p) for group in optimizer.param_groups for p in group["params"]}
+    assert optimized_params == {id(p) for p in trainer.model.parameters()}
+    assert (trainer.teacher_model is not None) == use_distillation_loss
 
 
 @pytest.mark.llm
