@@ -9,6 +9,7 @@ from typing import Dict
 from typing import List
 from typing import Optional
 from typing import Type
+import warnings
 
 from accelerate.utils import DistributedType
 from datasets import Dataset
@@ -117,6 +118,17 @@ def _prepare_model(model: torch.nn.Module) -> torch.nn.Module:
     return model
 
 
+def _resolve_trainer_cls(model: torch.nn.Module,
+                         trainer_cls: Optional[Type[Trainer]]) -> Type[Trainer]:
+    """Return *trainer_cls* if given, otherwise :class:`RotationTrainer` when
+    the model has trainable rotation matrices, or :class:`GeneralizedTrainer`."""
+    if trainer_cls is not None:
+        return trainer_cls
+    if len(extract_trainable_rotation_matrices(model)) > 0:
+        return RotationTrainer
+    return GeneralizedTrainer
+
+
 def apply_fine_tuning(
         model: torch.nn.Module,
         tokenizer: PreTrainedTokenizerBase,
@@ -129,13 +141,15 @@ def apply_fine_tuning(
     The training arguments are parsed from *extra_args* via
     :func:`parse_rotation_optimization_args`, using
     ``trainer_cls.training_args_cls`` when available. The optimizer(s) and
-    scheduler(s) are built from ``training_args.optimizer_scheduler_args``. When
-    that is ``None``:
+    scheduler(s) are built from ``training_args.optimizer_scheduler_args``.
+    When no *trainer_cls* is given:
 
     * If trainable rotation matrices are found, :class:`RotationTrainer` is used
-      by default (CaileySGD on the rotations, via ``optimizer_scheduler_args``).
-    * Otherwise, ``(None, None)`` is passed to the Trainer so that it uses its
-      built-in optimizer (AdamW by default).
+      (CaileySGD on the rotations, via ``optimizer_scheduler_args``).
+    * Otherwise, :class:`GeneralizedTrainer` is used, which falls back to the
+      HuggingFace Trainer's default optimizer and scheduler (``--optim``, AdamW
+      by default) over all parameters with ``requires_grad=True``. This includes
+      embeddings, norms and any learnable quantizer parameters.
 
     Parameters
     ----------
@@ -152,20 +166,15 @@ def apply_fine_tuning(
         Its ``training_args_cls`` class attribute customises the training
         arguments (including the optimizer/scheduler setup through
         ``optimizer_scheduler_args``). When ``None`` (the default),
-        ``GeneralizedTrainer`` (or the built-in ``Trainer``) is used.
+        :class:`RotationTrainer` is used if the model has trainable rotation
+        matrices, and :class:`GeneralizedTrainer` otherwise.
     extra_args : list of str, optional
         Raw CLI-style extra arguments parsed into the training-arguments
         dataclass (see :func:`parse_rotation_optimization_args`).
     """
 
-    if trainer_cls is None:
-        if len(extract_trainable_rotation_matrices(model)) == 0:
-            raise RuntimeError(
-                "No Custom Trainer has been defined and no optimizable rotations are present in the model."
-            )
-        trainer_cls = RotationTrainer
-    else:
-        trainer_cls = trainer_cls
+    use_default_trainer = trainer_cls is None
+    trainer_cls = _resolve_trainer_cls(model, trainer_cls)
 
     training_args = parse_rotation_optimization_args(extra_args=extra_args, trainer_cls=trainer_cls)
 
@@ -174,6 +183,11 @@ def apply_fine_tuning(
     # Enable skipping training
     if training_args.max_steps <= 0:
         return
+    if use_default_trainer and trainer_cls is GeneralizedTrainer:
+        warnings.warn(
+            "No custom trainer was provided and no trainable rotation matrices were found: "
+            "fine-tuning all parameters with requires_grad=True using GeneralizedTrainer and "
+            "the default HuggingFace optimizer.")
     # Remove hooks and empty cache before starting training
     remove_hooks(model)
     torch.cuda.empty_cache()
