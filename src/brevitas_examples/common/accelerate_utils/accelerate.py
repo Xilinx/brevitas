@@ -330,7 +330,8 @@ def remove_hooks(model: torch.nn.Module) -> torch.nn.Module:
     for module in model.modules():
         forward = module.__dict__.get("forward", None)
         instance_func = getattr(forward, "__func__", None)
-        # getattr_static: reading `forward` on a ScriptModule class (BREVITAS_JIT=1) raises
+        # We use getattr_static instead of getattr otherwise we would get an error
+        # with JIT enabled
         class_func = inspect.getattr_static(type(module), "forward", None)
         if instance_func is not None and instance_func is class_func:
             del module.forward
