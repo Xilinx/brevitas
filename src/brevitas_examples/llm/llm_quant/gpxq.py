@@ -3,8 +3,10 @@
 
 from copy import deepcopy
 from functools import partial
+import itertools
 from typing import Optional
 from typing import Type
+from typing import Union
 
 from accelerate.utils.operations import send_to_device
 import torch
@@ -34,6 +36,23 @@ from brevitas_examples.common.axe import a2gpfq_mode
 from brevitas_examples.common.axe import a2gptq_mode
 
 
+def _get_execution_device(module: torch.nn.Module) -> Union[torch.device, str, int]:
+    """Device `module` runs its forward on.
+
+    After offload_model, accelerate-dispatched blocks carry an AlignDevicesHook whose
+    execution_device can differ from where the parameters live (e.g. 'meta' when
+    offloaded to RAM). Otherwise use the device of the first non-meta parameter or
+    buffer."""
+    hook = getattr(module, "_hf_hook", None)
+    for h in getattr(hook, "hooks", [hook]) if hook is not None else []:  # SequentialHook
+        if getattr(h, "execution_device", None) is not None:
+            return h.execution_device
+    for t in itertools.chain(module.parameters(), module.buffers()):
+        if t.device.type != "meta":
+            return t.device
+    return "cpu"
+
+
 def _gptq_block_optimization_callback(
         gptq,
         cached_args,
@@ -41,10 +60,11 @@ def _gptq_block_optimization_callback(
         _unused_cached_args,
         _unused_cached_kwargs,
         _unused_context_manager):
+    device = _get_execution_device(gptq.model)
     for _ in tqdm(range(gptq.num_layers), desc="Layers", leave=False):
         for args, kwargs in zip(cached_args, cached_kwargs):
-            args = send_to_device(args, 'cuda')
-            kwargs = send_to_device(kwargs, 'cuda')
+            args = send_to_device(args, device)
+            kwargs = send_to_device(kwargs, device)
             gptq.model(*args, **kwargs)
         gptq.update()
 
@@ -56,9 +76,10 @@ def _magr_block_optimization_callback(
         _unused_cached_args,
         _unused_cached_kwargs,
         _unused_context_manager):
+    device = _get_execution_device(magr.model)
     for args, kwargs in zip(cached_args, cached_kwargs):
-        args = send_to_device(args, 'cuda')
-        kwargs = send_to_device(kwargs, 'cuda')
+        args = send_to_device(args, device)
+        kwargs = send_to_device(kwargs, device)
         magr.model(*args, **kwargs)
     magr.update()
 
@@ -70,6 +91,7 @@ def _gpfq_or_qronos_block_optimization_callback(
         quant_cached_args,
         quant_cached_kwargs,
         disable_quantization_cm):
+    device = _get_execution_device(gpxq.model)
     for _ in tqdm(range(gpxq.num_layers), desc="Layers", leave=False):
         for quant_args, quant_kwargs, float_args, float_kwargs in zip(
                 quant_cached_args,
@@ -77,16 +99,16 @@ def _gpfq_or_qronos_block_optimization_callback(
                 float_cached_args,
                 float_cached_kwargs):
             # Run the quantized pass first. GPFQ and Qronos store its input.
-            quant_args = send_to_device(quant_args, 'cuda')
-            quant_kwargs = send_to_device(quant_kwargs, 'cuda')
+            quant_args = send_to_device(quant_args, device)
+            quant_kwargs = send_to_device(quant_kwargs, device)
             gpxq.model(*quant_args, **quant_kwargs)
             # Run the float pass second. GPFQ and Qronos use the input pair to update G.
             # NOTE: gpxq_mode inherits from quantization_status_manager. gpfq_mode makes
             # the inherited manager a no-op (see graph/gpfq.py), so it does not interact
             # with this manager. This manager disables quantization only for the float pass.
             with disable_quantization_cm:
-                float_args = send_to_device(float_args, 'cuda')
-                float_kwargs = send_to_device(float_kwargs, 'cuda')
+                float_args = send_to_device(float_args, device)
+                float_kwargs = send_to_device(float_kwargs, device)
                 gpxq.model(*float_args, **float_kwargs)
         # Update after all input pairs are available for the current layer.
         gpxq.update()
@@ -190,6 +212,7 @@ def _block_optimization(
                 disable_quantization_cm)
 
         if index < len(blocks) - 1:
+            device = _get_execution_device(block)
             # Once the block is done, we need to update the input to the next block
             if solves_mismatched_objective:
                 past_quant_cached_args = deepcopy(quant_cached_args)
@@ -198,8 +221,8 @@ def _block_optimization(
                     partial(_intercept_output, cached_args=quant_cached_args), with_kwargs=True)
                 for args, kwargs in zip(past_quant_cached_args, quant_cached_kwargs):
                     try:
-                        args = send_to_device(args, 'cuda')
-                        kwargs = send_to_device(kwargs, 'cuda')
+                        args = send_to_device(args, device)
+                        kwargs = send_to_device(kwargs, device)
                         block(*args, **kwargs)
                     except StopFwdException:
                         pass
@@ -219,8 +242,8 @@ def _block_optimization(
             with disable_quantization_cm:
                 for args, kwargs in zip(past_float_cached_args, past_float_cached_kwargs):
                     try:
-                        args = send_to_device(args, 'cuda')
-                        kwargs = send_to_device(kwargs, 'cuda')
+                        args = send_to_device(args, device)
+                        kwargs = send_to_device(kwargs, device)
                         block(*args, **kwargs)
                     except StopFwdException:
                         pass
