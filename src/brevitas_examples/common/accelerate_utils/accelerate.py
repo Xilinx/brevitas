@@ -1,6 +1,7 @@
 # Copyright (C) 2023, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 
+import inspect
 import logging
 from typing import Dict
 from typing import Mapping
@@ -325,10 +326,12 @@ def remove_hooks(model: torch.nn.Module) -> torch.nn.Module:
                 del module.offload_params
     remove_hook_from_module(model, recurse=True)
     # accelerate restores the original forward as an instance attribute: drop it when it is just the
-    # class forward, so that the module (e.g., when traced by dynamo) is the same as before the hooks
+    # class forward, so that the module (e.g., when traced by dynamo) is the same as before the hooks.
+    # getattr_static: reading `forward` on a ScriptModule class (BREVITAS_JIT=1) raises
     for module in model.modules():
         forward = module.__dict__.get("forward", None)
-        if getattr(forward, "__func__", None) is type(module).forward:
+        func = getattr(forward, "__func__", None)
+        if func is not None and func is inspect.getattr_static(type(module), "forward", None):
             del module.forward
     model.cpu()
     if hasattr(model, "graph"):
