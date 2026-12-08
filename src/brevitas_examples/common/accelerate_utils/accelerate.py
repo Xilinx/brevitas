@@ -327,11 +327,12 @@ def remove_hooks(model: torch.nn.Module) -> torch.nn.Module:
     remove_hook_from_module(model, recurse=True)
     # accelerate restores the original forward as an instance attribute: drop it when it is just the
     # class forward, so that the module (e.g., when traced by dynamo) is the same as before the hooks.
-    # getattr_static: reading `forward` on a ScriptModule class (BREVITAS_JIT=1) raises
     for module in model.modules():
         forward = module.__dict__.get("forward", None)
-        func = getattr(forward, "__func__", None)
-        if func is not None and func is inspect.getattr_static(type(module), "forward", None):
+        instance_func = getattr(forward, "__func__", None)
+        # getattr_static: reading `forward` on a ScriptModule class (BREVITAS_JIT=1) raises
+        class_func = inspect.getattr_static(type(module), "forward", None)
+        if instance_func is not None and instance_func is class_func:
             del module.forward
     model.cpu()
     if hasattr(model, "graph"):
