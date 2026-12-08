@@ -690,6 +690,46 @@ def test_small_models_rotation_dtype(default_run_args, main):
 
 
 @pytest.mark.llm
+@pytest_cases.parametrize("use_distillation_loss", [False, True], ids=["ce", "distillation"])
+def test_small_models_fine_tune_default_trainer(default_run_args, main, use_distillation_loss):
+    # Without --rotation and --custom-trainer, all model parameters are fine-tuned
+    # with GeneralizedTrainer and the HuggingFace Trainer's default optimizer.
+    args = default_run_args
+    args.update(
+        model="hf-internal-testing/tiny-random-LlamaForCausalLM",
+        eval=False,
+        act_calibration=False,
+        weight_bit_width=4,
+        input_bit_width=None,
+        fine_tune=True,
+        nsamples_rot_calibration=2)
+    extra_args = [
+        "--max_steps", "2", "--per_device_train_batch_size", "1", "--learning_rate", "1e-3"]
+    if use_distillation_loss:
+        extra_args += ["--use_distillation_loss", "True", "--gamma", "0.0"]
+    trainers = []
+    train = GeneralizedTrainer.train
+
+    def record_trainer(self, *args, **kwargs):
+        trainers.append(self)
+        return train(self, *args, **kwargs)
+
+    with patch.object(GeneralizedTrainer, "train", record_trainer):
+        with pytest.warns(UserWarning, match="No custom trainer was provided"):
+            main(args, extra_args)
+    trainer, = trainers
+    assert type(trainer) is GeneralizedTrainer
+    assert trainer.state.global_step == 2
+    # Unwrap accelerate's AcceleratedOptimizer, if present
+    optimizer = getattr(trainer.optimizer, "optimizer", trainer.optimizer)
+    assert type(optimizer) is torch.optim.AdamW
+    # No parameter was frozen before building the default optimizer
+    optimized_params = {id(p) for group in optimizer.param_groups for p in group["params"]}
+    assert optimized_params == {id(p) for p in trainer.model.parameters()}
+    assert (trainer.teacher_model is not None) == use_distillation_loss
+
+
+@pytest.mark.llm
 @pytest_cases.parametrize(
     "kwargs",
     [

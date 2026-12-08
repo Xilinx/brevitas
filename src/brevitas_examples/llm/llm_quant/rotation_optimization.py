@@ -140,16 +140,20 @@ def apply_fine_tuning(
 
     The training arguments are parsed from *extra_args* via
     :func:`parse_rotation_optimization_args`, using
-    ``trainer_cls.training_args_cls`` when available. The optimizer(s) and
-    scheduler(s) are built from ``training_args.optimizer_scheduler_args``.
+    ``trainer_cls.training_args_cls`` when available. When
+    ``training_args.optimizer_scheduler_args`` is set, all parameters are frozen
+    and the optimizer(s) and scheduler(s) are built from it, unfreezing only the
+    selected parameters. Otherwise, the HuggingFace Trainer's default optimizer
+    and scheduler (``--optim``, AdamW by default) are used over all parameters
+    with ``requires_grad=True``. This includes embeddings, norms and any
+    learnable quantizer parameters.
+
     When no *trainer_cls* is given:
 
     * If trainable rotation matrices are found, :class:`RotationTrainer` is used
       (CaileySGD on the rotations, via ``optimizer_scheduler_args``).
-    * Otherwise, :class:`GeneralizedTrainer` is used, which falls back to the
-      HuggingFace Trainer's default optimizer and scheduler (``--optim``, AdamW
-      by default) over all parameters with ``requires_grad=True``. This includes
-      embeddings, norms and any learnable quantizer parameters.
+    * Otherwise, :class:`GeneralizedTrainer` is used, with the Trainer's default
+      optimizer and scheduler.
 
     Parameters
     ----------
@@ -191,18 +195,16 @@ def apply_fine_tuning(
     # Remove hooks and empty cache before starting training
     remove_hooks(model)
     torch.cuda.empty_cache()
-    # Freeze all model parameters; individual param groups will be
-    # unfrozen by the optimizer-building helpers.
-    for param in model.parameters():
-        param.requires_grad = False
-
-    # Build optimizer / scheduler pair from the training args.
-    if training_args.optimizer_scheduler_args is None:
-        raise RuntimeError("TrainingArguments needs to specify optimizer_scheduler_args")
-
-    # The optimizer-building helpers unfreeze the parameters of each
-    # selected param group.
-    optimizers = _build_optimizers_from_configs(model, training_args)
+    if training_args.optimizer_scheduler_args is not None:
+        # Freeze all model parameters; the optimizer-building helpers unfreeze
+        # the parameters of each selected param group.
+        for param in model.parameters():
+            param.requires_grad = False
+        optimizers = _build_optimizers_from_configs(model, training_args)
+    else:
+        # The Trainer builds its default optimizer and scheduler over every
+        # parameter with requires_grad=True.
+        optimizers = (None, None)
 
     trainer_kwargs: Dict[str, Any] = dict(
         model=model,
