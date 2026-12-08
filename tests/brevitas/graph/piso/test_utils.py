@@ -6,6 +6,7 @@ accessors and ordering helper (brevitas.graph.piso.utils)."""
 import pytest
 import torch
 
+from brevitas.graph.piso.core import ScaleOptimizer
 from brevitas.graph.piso.utils import _build_grid
 from brevitas.graph.piso.utils import _get_base_scale
 from brevitas.graph.piso.utils import _grid_threshold
@@ -264,3 +265,16 @@ def test_has_zero_zero_point():
     assert _has_zero_zero_point(_build_quant_linear(_IntPerChannelWeight)) is True
     assert _has_zero_zero_point(
         _build_quant_linear(_IntPerGroupWeight, weight_group_size=4)) is True
+
+
+def test_scale_optimizer_rejects_offloaded_layer():
+    # Offloaded params are on the meta device: the caller must materialize them (e.g., with
+    # materialized_params) instead of letting the solver run on placeholders
+    weight_quant = Int8WeightPerChannelFloat.let(
+        scaling_impl_type=ScalingImplType.PARAMETER_FROM_STATS)
+    layer = qnn.QuantLinear(8, 4, bias=False, weight_quant=weight_quant)
+    assert ScaleOptimizer.is_layer_valid(layer)
+    layer.to_empty(device='meta')
+    optimizer = ScaleOptimizer(solver_device='cpu', hessian_mode='diagonal')
+    with pytest.raises(RuntimeError, match="meta device"):
+        optimizer.single_layer_update(layer, torch.eye(8).unsqueeze(0))

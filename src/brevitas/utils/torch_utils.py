@@ -120,6 +120,38 @@ def same_storage(a: torch.Tensor, b: torch.Tensor) -> bool:
     return a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
 
 
+class materialized_params:
+    """Materialize the parameters of modules offloaded with accelerate for the duration of the block.
+
+    Modules offloaded by `offload_model` (brevitas_examples) hold their parameters on the meta device
+    and expose `allocate_params` / `offload_params`. On enter, the parameters are loaded on the
+    execution device; on exit, also on early returns and exceptions, their current values are
+    written back to the offloaded copy and released.
+
+    Modules are left in the state they had on enter: modules that are not offloaded, or whose
+    parameters are already materialized (e.g. by an enclosing block), are neither loaded nor released.
+    In particular, a nested block does not reload the parameters, which would discard the values
+    written since they were loaded.
+    """
+
+    def __init__(self, *modules: torch.nn.Module):
+        self.modules = modules
+        self.materialized = []
+
+    def __enter__(self):
+        for module in self.modules:
+            if hasattr(module, 'allocate_params') and any(p.is_meta for p in module.parameters()):
+                module.allocate_params(module)
+                self.materialized.append(module)
+        return self
+
+    def __exit__(self, type, value, traceback):
+        for module in reversed(self.materialized):
+            if hasattr(module, 'offload_params'):
+                module.offload_params(module)
+        self.materialized = []
+
+
 def compute_channel_view_shape(tensor: torch.Tensor, channel_dim: int):
     broadcast_shape = [1] * len(tensor.size())
     broadcast_shape[channel_dim] = -1
