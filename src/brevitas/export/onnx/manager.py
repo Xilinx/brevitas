@@ -35,7 +35,6 @@ from brevitas.quant_tensor import QuantTensor
 from brevitas.utils.logging import setup_logger
 
 from ..manager import _override_act_caching_mode
-from ..manager import _restore_act_caching_mode
 from ..manager import BaseManager
 from ..manager import ExportContext
 
@@ -134,12 +133,10 @@ class ONNXBaseManager(BaseManager, ABC):
         cls.register_custom_fns()
 
         with torch.no_grad():
-            with ExportContext(cls):
+            with ExportContext(cls, module) as export_context:
                 with warnings.catch_warnings():
                     if disable_warnings:
                         warnings.simplefilter("ignore")
-                    training_state = module.training
-                    module = module.eval()
                     module.apply(cls.set_export_handler)
                     if input_shape is not None:
                         args = torch.empty(input_shape, dtype=torch.float)
@@ -167,7 +164,7 @@ class ONNXBaseManager(BaseManager, ABC):
                         else:
                             args = (args,)
                     # enable export mode, this triggers collecting export values into handlers
-                    cls.set_export_mode(module, enabled=True)
+                    export_context.enable_export_mode()
                     # temporarily disable input caching to avoid collectives empty debug values
                     module.apply(lambda m: _override_act_caching_mode(m, enabled=False))
                     # perform export pass
@@ -187,11 +184,6 @@ class ONNXBaseManager(BaseManager, ABC):
                     patch_export = PatchFp8Ops if fp8_export_patch else nullcontext
                     with patch_export():
                         torch.onnx.export(module, args, export_target, **onnx_export_kwargs)
-
-                    # restore the model to previous properties
-                    module.apply(lambda m: _restore_act_caching_mode(m))
-                    cls.set_export_mode(module, enabled=False)
-                    module.train(training_state)
 
                     # do some cleanup on the exported ONNX model
                     if export_path is not None:
