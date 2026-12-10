@@ -129,6 +129,7 @@ class GPTQ(GPxQ):
         # We do not explicity permute the weight matrix, only the Hessian.
         permutation_list = []
         weight = weight.view(self.groups, -1, weight.shape[-1])
+        self._working_weight = weight
         # For groupwise convolution, these operations are groupwise so we iterate
         for i in range(self.groups):
             # If a diagonal element on the Hessian is zero, we can set to 0 the corresponding
@@ -195,6 +196,8 @@ class GPTQ(GPxQ):
                 weight[group_index, :, perm[i2:]] -= (
                     error_block[group_index].matmul(h_inv[group_index, i1:i2,
                                                           i2:].to(dev))).to(dtype)
+        self._sync_transposed_weight()
+        self._working_weight = None
         if hasattr(self.layer, 'offload_params'):
             self.layer.offload_params(self.layer)
 
