@@ -134,6 +134,7 @@ class GPFQ(GPxQ):
             weight = weight.flatten(1)
             weight_orig = weight_orig.flatten(1)
         weight = weight.view(self.groups, -1, weight.shape[-1])  # [Groups, OC/Groups, IC]
+        self._working_weight = weight
         weight_orig = weight_orig.view(
             self.groups, -1, weight_orig.shape[-1])  # [Groups, OC/Groups, IC]
 
@@ -194,6 +195,8 @@ class GPFQ(GPxQ):
                 assert not torch.isnan(q_arg).any()
                 weight[group_index, :, i] = q_arg.to(dtype)
 
+        self._sync_transposed_weight()
+        self._working_weight = None
         if hasattr(self.layer, 'offload_params'):
             self.layer.offload_params(self.layer)
 

@@ -116,11 +116,6 @@ class gpxq_mode(quantization_status_manager):
         else:
             is_quant_enabled = False
         if isinstance(module, (nn.Linear, *SUPPORTED_CONV_OP)):
-            # ConvTranspose is temporarily unsupported in GPxQ
-            # See https://github.com/Xilinx/brevitas/issues/1479
-            if is_conv_transposed(module):
-                warnings.warn("ConvTranspose is temporarily unsupported for GPxQ, skipping.")
-                return False
             return is_quant_enabled
         else:
             return False
@@ -228,6 +223,8 @@ class GPxQ(ABC):
         self.disable_pre_forward_hook = False
         # Some layers require knowledge from quant inputs to compute quant weights
         self.quant_metadata = None
+        # Working weight tensor reference for syncing non-contiguous views (e.g., ConvTranspose)
+        self._working_weight = None
 
     @property
     def use_intermediate_buffer(self):
@@ -306,6 +303,17 @@ class GPxQ(ABC):
     def single_layer_update(self):
         pass
 
+    def _sync_transposed_weight(self, weight=None):
+        if not is_conv_transposed(self.layer):
+            return
+        if weight is None:
+            weight = self._working_weight
+        if weight is None:
+            return
+        orig_shape = self.layer.weight.shape
+        transposed_shape = (orig_shape[1], orig_shape[0], *orig_shape[2:])
+        self.layer.weight.data.copy_(weight.reshape(transposed_shape).transpose(1, 0))
+
     def get_quant_weights(self, i, i1, permutation_list, with_quant_history=False):
 
         # If the weight quantizer has not been initialized, raise an error
@@ -352,7 +360,7 @@ class GPxQ(ABC):
             no_slice_conv = no_slice or (self.groups > 1 or is_conv_transposed(self.layer))
 
             if no_slice_conv:
-
+                self._sync_transposed_weight()
                 quant_weight = self.layer.quant_weight(quant_input=self.quant_metadata)
                 quant_weight = _unpack_quant_tensor(quant_weight)
 
