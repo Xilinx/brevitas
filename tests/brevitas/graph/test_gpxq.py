@@ -32,9 +32,6 @@ def _a2q_layer_filter_fnc(layer: nn.Module) -> bool:
         kernel_size = np.prod(layer.kernel_size)
         if kernel_size == 1 and layer.groups == layer.in_channels:
             return False
-    # Known issue with ConvTranspose2d (#1479)
-    if isinstance(layer, nn.ConvTranspose2d):
-        return False
     return gpxq_mode._is_module_supported(None, layer)
 
 
@@ -557,3 +554,54 @@ class TestAXEThresholds:
         thresholds = axe.get_thresholds(weight.unsqueeze(0), scales.unsqueeze(0), 1)
         assert thresholds.shape == expected.shape
         assert torch.allclose(thresholds, expected, atol=1e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize('algo', ['gptq', 'gpfq', 'qronos', 'magr', 'a2gptq', 'a2gpfq'])
+def test_convtranspose_weight_sync(algo):
+    torch.manual_seed(0)
+    layer = qnn.QuantConvTranspose2d(
+        in_channels=4,
+        out_channels=6,
+        kernel_size=3,
+        input_quant=Int8ActPerTensorFloat,
+        weight_quant=Int8WeightPerTensorFloat,
+        weight_scaling_impl_type='parameter_from_stats')
+    model = nn.Sequential(layer).eval()
+    x = torch.randn(4, 4, 8, 8)
+    with torch.no_grad():
+        model(x)  # initialize quantizer scales before GPxQ/AXE
+    orig_weight = layer.weight.detach().clone()
+
+    if algo == 'gptq':
+        ctx = gptq_mode(model, use_quant_activations=True)
+    elif algo == 'gpfq':
+        ctx = gpfq_mode(model, use_quant_activations=True)
+    elif algo == 'qronos':
+        ctx = gpfq_mode(model, use_quant_activations=True, algorithm_impl=Qronos)
+    elif algo == 'magr':
+        ctx = magr_mode(model)
+    elif algo == 'a2gptq':
+        ctx = a2gptq_mode(
+            model,
+            use_quant_activations=True,
+            max_accumulator_bit_width=16,
+            max_accumulator_tile_size=12)
+    elif algo == 'a2gpfq':
+        ctx = a2gpfq_mode(
+            model,
+            use_quant_activations=True,
+            max_accumulator_bit_width=16,
+            max_accumulator_tile_size=12)
+
+    with torch.no_grad():
+        with ctx as mode:
+            for _ in range(mode.num_layers):
+                mode.model(x)
+                mode.update()
+            if algo in ('a2gptq', 'a2gpfq'):
+                gpxq_impl = next(iter(mode.gpxq_layers.values()))
+                _verify_accumulator_constraints(gpxq_impl, max_accumulator_bit_width=16)
+
+    updated_weight = layer.weight.detach()
+    assert torch.isfinite(updated_weight).all()
+    assert not torch.equal(updated_weight, orig_weight), f"{algo} did not update weights"

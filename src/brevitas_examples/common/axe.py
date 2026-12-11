@@ -287,6 +287,7 @@ class A2GPTQ(AXEMixin, GPTQ):
 
         scales = scales.view(self.groups, -1, weight.shape[-1])
         weight = weight.view(self.groups, -1, weight.shape[-1])  # [Groups, OC/Groups, IC]
+        self._working_weight = weight
 
         # List with permutation tensors for the Hessian and weight matrix.
         # If act_order is False, the tensors will be ordered indexes.
@@ -406,6 +407,8 @@ class A2GPTQ(AXEMixin, GPTQ):
                 weight[group_index, :, perm[i2:]] -= (
                     error_block[group_index].matmul(h_inv[group_index, i1:i2,
                                                           i2:].to(dev))).to(dtype)
+        self._sync_transposed_weight()
+        self._working_weight = None
         if hasattr(self.layer, "offload_params"):
             self.layer.offload_params(self.layer)
 
@@ -473,6 +476,7 @@ class A2GPFQ(AXEMixin, GPFQ):
         weight_orig = weight_orig.view(self.groups, -1, weight.shape[-1])
         scales = scales.view(self.groups, -1, weight.shape[-1])
         weight = weight.view(self.groups, -1, weight.shape[-1])  # [Groups, OC/Groups, IC]
+        self._working_weight = weight
 
         # Get the diagonals of the covariance matrices here
         permutation_list = []
@@ -578,6 +582,8 @@ class A2GPFQ(AXEMixin, GPFQ):
                 pos_limits[group_index, block_index, q >= 0] += q[q >= 0].to(lim_dtype)
                 neg_limits[group_index, block_index, q <= 0] += q[q <= 0].to(lim_dtype)
 
+        self._sync_transposed_weight()
+        self._working_weight = None
         if hasattr(self.layer, 'offload_params'):
             self.layer.offload_params(self.layer)
 
