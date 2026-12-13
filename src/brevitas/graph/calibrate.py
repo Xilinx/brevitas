@@ -9,19 +9,23 @@ from typing import Optional
 from typing import Tuple
 from typing import Type
 from typing import Union
+import warnings
 
 import torch
 from torch import nn
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from brevitas.core.scaling.runtime import RuntimeDynamicGroupStatsScaling
 from brevitas.nn.quant_layer import QuantWeightBiasInputOutputLayer as QuantWBIOL
+from brevitas.proxy.float_runtime_quant import DynamicActFloatQuantProxyFromInjector
 from brevitas.proxy.parameter_quant import BiasQuantProxyFromInjectorBase
 from brevitas.proxy.parameter_quant import ParameterQuantProxyFromInjector
 from brevitas.proxy.parameter_quant import WeightQuantProxyFromInjectorBase
 from brevitas.proxy.quant_proxy import QuantProxyFromInjector
 from brevitas.proxy.runtime_quant import ActQuantProxyFromInjectorBase
 from brevitas.proxy.runtime_quant import ClampQuantProxyFromInjector
+from brevitas.proxy.runtime_quant import DynamicActQuantProxyFromInjector
 from brevitas.proxy.runtime_quant import TruncQuantProxyFromInjector
 from brevitas.quant_tensor import QuantTensor
 from brevitas.quant_tensor.base_quant_tensor import _unpack_quant_tensor
@@ -42,6 +46,16 @@ _WEIGHT_PROXIES = (WeightQuantProxyFromInjectorBase,)
 _BIAS_PROXIES = (BiasQuantProxyFromInjectorBase,)
 
 _ACC_PROXIES = (TruncQuantProxyFromInjector, ClampQuantProxyFromInjector)
+_DYNAMIC_ACT_PROXIES = (
+    DynamicActQuantProxyFromInjector,
+    DynamicActFloatQuantProxyFromInjector)
+
+
+def _is_dynamic_act_proxy(module: nn.Module) -> bool:
+    if isinstance(module, _DYNAMIC_ACT_PROXIES):
+        return True
+    return any(isinstance(m, RuntimeDynamicGroupStatsScaling) for m in module.modules())
+
 
 _LAYERS_TO_CLIP = (
     nn.Conv1d,
@@ -170,12 +184,17 @@ class QuantizationStatusManager:
             elif isinstance(module, ActQuantProxyFromInjectorBase):
                 module.train(is_training)
                 previous_state[module] = module.disable_quant
+                use_observer_only = (
+                    disable_quant and call_act_quantizer_impl and
+                    not _is_dynamic_act_proxy(module))
                 for m in module.modules():
                     if hasattr(m, 'observer_only'):
                         previous_observer_state[m] = m.observer_only
-                        m.observer_only = disable_quant and call_act_quantizer_impl
-                # When call_act_quantizer_impl=False, quantization is not disabled
-                module.disable_quant = disable_quant and not call_act_quantizer_impl
+                        m.observer_only = use_observer_only
+                # When call_act_quantizer_impl=False, quantization is disabled directly.
+                # Dynamic/groupwise activation quantizers cannot use observer_only mode
+                # and are disabled directly when disable_quant=True.
+                module.disable_quant = disable_quant and not use_observer_only
         return previous_state, previous_observer_state
 
     @staticmethod
@@ -474,6 +493,25 @@ class calibration_mode(quantization_status_manager):
 
     def __enter__(self):
         if self.enabled:
+            has_dynamic_act = False
+            has_static_act = False
+            for module in self.model.modules():
+                if isinstance(module, ActQuantProxyFromInjectorBase) and module.is_quant_enabled:
+                    if _is_dynamic_act_proxy(module):
+                        has_dynamic_act = True
+                    else:
+                        has_static_act = True
+            if has_dynamic_act and not has_static_act:
+                raise RuntimeError(
+                    "calibration_mode is not supported for models with only dynamic/MX "
+                    "activation quantizers, as their scales are computed dynamically at "
+                    "runtime and do not require offline calibration.")
+            if has_dynamic_act and has_static_act:
+                warnings.warn(
+                    "Dynamic/MX activation quantizers do not require calibration and will "
+                    "be temporarily disabled during calibration_mode.",
+                    UserWarning,
+                    stacklevel=2)
             # Call __enter__ on quantization_status_manager context manager
             super().__enter__()
             self.model.apply(extend_collect_stats_steps)
