@@ -28,6 +28,8 @@ import brevitas.nn as qnn
 from brevitas.proxy.runtime_quant import ActQuantProxyFromInjectorBase
 from brevitas.quant import Int8ActPerTensorFixedPoint
 from brevitas.quant.float import Fp8e4m3ActPerTensorFloat
+from brevitas.quant.mx_quant_ocp import MXFloat8e4m3Act
+from brevitas.quant.mx_quant_ocp import MXInt8Act
 from brevitas.quant.scaled_int import Int8ActPerTensorFloat
 from brevitas.quant.scaled_int import Int8BiasPerTensorFloatInternalScaling
 from brevitas.quant.scaled_int import Int8WeightPerTensorFloat
@@ -510,3 +512,83 @@ class TestQuantizationStatusManager():
 
         # Verify that output matches the expected
         assert torch.allclose(expected_output, output)
+
+
+@pytest.mark.parametrize('act_quant', [MXInt8Act, MXFloat8e4m3Act])
+def test_calibration_mode_mx_act_raises(act_quant):
+    model = qnn.QuantLinear(
+        in_features=64,
+        out_features=32,
+        bias=True,
+        input_quant=act_quant,
+        weight_quant=None,
+        bias_quant=None,
+    ).eval()
+    x = torch.randn(2, 64)
+
+    with pytest.raises(RuntimeError, match="dynamic/MX activation quantizers"):
+        with calibration_mode(model):
+            model(x)
+
+    # Model state must remain unchanged after failed __enter__
+    assert not model.training
+    assert not model.input_quant.training
+    assert not model.input_quant.disable_quant
+    assert not model.input_quant.fused_activation_quant_proxy.tensor_quant.observer_only
+
+    # Disabled calibration_mode should be a no-op
+    with calibration_mode(model, enabled=False):
+        out = model(x)
+    assert out.shape == (2, 32)
+
+
+@pytest.mark.parametrize('mx_act_quant', [MXInt8Act, MXFloat8e4m3Act])
+def test_calibration_mode_mixed_static_and_mx_act(mx_act_quant):
+
+    class MixedModel(nn.Module):
+
+        def __init__(self):
+            super().__init__()
+            self.static_fc = qnn.QuantLinear(
+                in_features=64,
+                out_features=64,
+                bias=True,
+                input_quant=Int8ActPerTensorFloat,
+                weight_quant=None,
+                bias_quant=None,
+            )
+            self.mx_fc = qnn.QuantLinear(
+                in_features=64,
+                out_features=32,
+                bias=True,
+                input_quant=mx_act_quant,
+                weight_quant=None,
+                bias_quant=None,
+            )
+
+        def forward(self, x):
+            return self.mx_fc(self.static_fc(x))
+
+    model = MixedModel().eval()
+    x = torch.randn(2, 64)
+
+    static_tq = model.static_fc.input_quant.fused_activation_quant_proxy.tensor_quant
+    mx_tq = model.mx_fc.input_quant.fused_activation_quant_proxy.tensor_quant
+
+    with pytest.warns(UserWarning, match="Dynamic/MX activation quantizers"):
+        with calibration_mode(model):
+            assert not model.static_fc.input_quant.disable_quant
+            assert static_tq.observer_only
+            assert model.mx_fc.input_quant.disable_quant
+            assert not mx_tq.observer_only
+            out = model(x)
+            assert out.shape == (2, 32)
+
+    # Verify both proxies are restored cleanly and inference works
+    assert not model.static_fc.input_quant.disable_quant
+    assert not static_tq.observer_only
+    assert not model.mx_fc.input_quant.disable_quant
+    assert not mx_tq.observer_only
+    assert not model.mx_fc.input_quant.training
+    out_after = model(x)
+    assert out_after.shape == (2, 32)
