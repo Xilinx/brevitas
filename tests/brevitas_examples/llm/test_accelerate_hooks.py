@@ -14,7 +14,10 @@ from torch import nn
 from brevitas.nn import QuantLinear
 from brevitas.quant.scaled_int import Int8ActPerTensorFloat
 from brevitas.quant.scaled_int import Int8WeightPerTensorFloat
+from brevitas.utils.torch_utils import materialized_params
 from brevitas_examples.common.accelerate_utils.accelerate import align_input
+from brevitas_examples.common.accelerate_utils.accelerate import allocate_params
+from brevitas_examples.common.accelerate_utils.accelerate import offload_params
 from brevitas_examples.common.accelerate_utils.accelerate import remove_hooks
 
 pytestmark = pytest.mark.llm
@@ -125,3 +128,51 @@ def test_remove_hooks_restores_tensors_added_or_removed_while_offloaded():
     for name, tensor in model.state_dict().items():
         if name in reference:
             assert torch.equal(tensor, reference[name])
+
+
+class _Scale(nn.Module):
+
+    def __init__(self):
+        super().__init__()
+        self.value = nn.Parameter(torch.ones(4))
+
+    def forward(self, x):
+        return x * self.value
+
+
+class _ScaledLinear(nn.Module):
+
+    def __init__(self):
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(4, 4))
+        self.scale = _Scale()
+
+    def forward(self, x):
+        return self.scale(x @ self.weight.t())
+
+
+def test_materialized_params_keeps_values_across_forwards_while_offloaded():
+    # As offload_model does, each module with parameters gets its own offloading hook, e.g. a layer
+    # and the scale of its weight quantizer
+    layer = _ScaledLinear()
+    weights = OffloadedWeightsLoader(
+        state_dict={
+            k: v.clone() for k, v in layer.state_dict().items()})
+    for module, prefix in ((layer, ''), (layer.scale, 'scale.')):
+        add_hook_to_module(
+            module,
+            AlignDevicesHook(
+                execution_device='cpu', offload=True, weights_map=PrefixedDataset(weights, prefix)))
+        module.allocate_params = allocate_params
+        module.offload_params = offload_params
+    assert layer.scale.value.is_meta
+
+    new_value = torch.full((4,), 2.)
+    with materialized_params(layer):
+        # e.g. PiSO writes the scale, then GPTQ runs the quantizer: the forward must not reload the
+        # previous value from the offloaded copy, nor move the scale back to the meta device
+        layer.scale.value.data.copy_(new_value)
+        layer(torch.ones(1, 4))
+        assert torch.equal(layer.scale.value, new_value)
+    assert layer.scale.value.is_meta
+    assert torch.equal(weights.state_dict['scale.value'], new_value)

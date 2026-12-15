@@ -132,6 +132,11 @@ class materialized_params:
     parameters are already materialized (e.g. by an enclosing block), are neither loaded nor released.
     In particular, a nested block does not reload the parameters, which would discard the values
     written since they were loaded.
+
+    Within the block, forwards of the loaded modules and of their submodules (e.g., the weight
+    quantizer of a layer) keep using the materialized parameters: their accelerate hooks are
+    prevented from reloading them from the offloaded copy, which would discard the values written
+    in the block, and from moving them back to the meta device after each forward.
     """
 
     def __init__(self, *modules: torch.nn.Module):
@@ -142,11 +147,19 @@ class materialized_params:
         for module in self.modules:
             if hasattr(module, 'allocate_params') and any(p.is_meta for p in module.parameters()):
                 module.allocate_params(module)
-                self.materialized.append(module)
+                hooks = [
+                    m._hf_hook
+                    for m in module.modules()
+                    if getattr(getattr(m, '_hf_hook', None), 'offload', False)]
+                for hook in hooks:
+                    hook.offload = False
+                self.materialized.append((module, hooks))
         return self
 
     def __exit__(self, type, value, traceback):
-        for module in reversed(self.materialized):
+        for module, hooks in reversed(self.materialized):
+            for hook in hooks:
+                hook.offload = True
             if hasattr(module, 'offload_params'):
                 module.offload_params(module)
         self.materialized = []

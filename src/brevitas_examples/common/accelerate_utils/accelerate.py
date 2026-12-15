@@ -432,6 +432,37 @@ def calc_cpu_device_map(absolute_mem_margin: float = 2.0 * 1e9,
     return cpu_device_map
 
 
+# We attach these functions to the hooked modules for convenience when modifying parameters during PTQ (e.g. SmoothQuant).
+# Attaching these functions allows use to fix a bug in accelerate with offloading to RAM/disk where even though a submodule parameter is updated, it is actually not updated in the AlignDevicesHook `weights_map` and thus
+# the update is ignored elsewhere.
+# TODO: Fix this bug directly in accelerate. https://github.com/huggingface/accelerate/pull/2214 would fix the bug for RAM offliading.
+def allocate_params(module):
+    """
+    This function calls the pre_forward function of the _hf_hook, making sure parameters are on
+    the selected device, rather than on the meta device.
+    """
+    if module._hf_hook.offload is False:
+        return
+    # When quantizing and retrieving parameters (e.g., during GPTQ), we want to recurse through
+    # all the submodules
+    for m in module.modules():
+        if hasattr(m, "_hf_hook"):
+            m._hf_hook.pre_forward(m)
+
+
+def offload_params(module):
+    """
+    This functions moves the parameters back to the meta device, after making sure to update the
+    internal state dict with the most recent values.
+    """
+    if module._hf_hook.offload is False:
+        return
+    update_internal_dict(module)
+    for m in module.modules():
+        if hasattr(m, "_hf_hook"):
+            m._hf_hook.post_forward(m, torch.tensor([]))
+
+
 def offload_model(
     model: torch.nn.Module,
     gpu_device_map: Optional[Dict[int, float]] = None,
@@ -473,35 +504,6 @@ def offload_model(
     config._FULL_STATE_DICT = False
     if "disk" in model.hf_device_map.values():
         raise ValueError("Disk offload is not supported with quantization.")
-
-    # We attach these functions to the hooked modules for convenience when modifying parameters during PTQ (e.g. SmoothQuant).
-    # Attaching these functions allows use to fix a bug in accelerate with offloading to RAM/disk where even though a submodule parameter is updated, it is actually not updated in the AlignDevicesHook `weights_map` and thus
-    # the update is ignored elsewhere.
-    # TODO: Fix this bug directly in accelerate. https://github.com/huggingface/accelerate/pull/2214 would fix the bug for RAM offliading.
-    def allocate_params(module):
-        """
-        This function calls the pre_forward function of the _hf_hook, making sure parameters are on
-        the selected device, rather than on the meta device.
-        """
-        if module._hf_hook.offload is False:
-            return
-        # When quantizing and retrieving parameters (e.g., during GPTQ), we want to recurse through
-        # all the submodules
-        for m in module.modules():
-            if hasattr(m, "_hf_hook"):
-                m._hf_hook.pre_forward(m)
-
-    def offload_params(module):
-        """
-        This functions moves the parameters back to the meta device, after making sure to update the
-        internal state dict with the most recent values.
-        """
-        if module._hf_hook.offload is False:
-            return
-        update_internal_dict(module)
-        for m in module.modules():
-            if hasattr(m, "_hf_hook"):
-                m._hf_hook.post_forward(m, torch.tensor([]))
 
     for module in model.modules():
         if hasattr(module, "_hf_hook"):
