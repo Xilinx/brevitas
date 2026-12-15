@@ -1,7 +1,12 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 
+from accelerate.hooks import add_hook_to_module
+from accelerate.hooks import AlignDevicesHook
 from accelerate.hooks import remove_hook_from_module
+from accelerate.utils import OffloadedWeightsLoader
+from accelerate.utils import PrefixedDataset
+from accelerate.utils import set_module_tensor_to_device
 import pytest
 import torch
 from torch import nn
@@ -85,3 +90,38 @@ def test_align_input_hooks_the_blocks():
     assert not hasattr(model.blocks[0].linear, "_hf_hook")
     remove_hooks(model)
     assert not any(hasattr(module, "_hf_hook") for module in model.modules())
+
+
+def test_remove_hooks_restores_tensors_added_or_removed_while_offloaded():
+    model = nn.Sequential(nn.Linear(4, 4, bias=False), nn.Linear(4, 4))
+    model[1].register_buffer('weight_orig', model[1].weight.detach().clone())
+    reference = {k: v.clone() for k, v in model.state_dict().items()}
+    # Offload both layers to CPU as dispatch_model does: the parameters go to the meta device and
+    # their values are kept in the weights map
+    weights = OffloadedWeightsLoader(state_dict={k: v.clone() for k, v in reference.items()})
+    for i in range(2):
+        add_hook_to_module(
+            model[i],
+            AlignDevicesHook(
+                execution_device='cpu',
+                offload=True,
+                weights_map=PrefixedDataset(weights, f'{i}.'),
+                offload_buffers=True))
+    assert model[0].weight.is_meta
+
+    # While offloaded, a bias is added (e.g., by bias correction), and its value is written to the
+    # weights map before being moved back to the meta device, as offload_params does
+    bias = torch.randn(4)
+    model[0].register_parameter('bias', nn.Parameter(bias.clone()))
+    weights.state_dict['0.bias'] = bias.clone()
+    set_module_tensor_to_device(model[0], 'bias', 'meta')
+    # ... and weight_orig is removed (e.g., by remove_weight_orig)
+    del model[1].weight_orig
+
+    remove_hooks(model)
+
+    assert torch.equal(model[0].bias, bias)
+    assert not hasattr(model[1], 'weight_orig')
+    for name, tensor in model.state_dict().items():
+        if name in reference:
+            assert torch.equal(tensor, reference[name])

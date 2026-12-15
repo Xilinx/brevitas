@@ -327,6 +327,29 @@ def offload_call_function(model: torch.fx.GraphModule, device_map: Dict):
     model.graph.lint()
 
 
+def _sync_restored_tensors(module: torch.nn.Module) -> None:
+    """Align the tensors that accelerate restores when removing an offloading hook with the module's
+    current tensors.
+
+    When a hook is removed, accelerate restores from the offloaded copy exactly the tensors the
+    module had when the hook was attached (`hook.original_devices`). Tensors added while the module
+    was hooked (e.g., a bias registered by bias correction) would stay on the meta device, and
+    tensors removed in the meantime (e.g., `weight_orig`) would make the restore fail."""
+    hook = module._hf_hook
+    for h in getattr(hook, "hooks", [hook]):  # SequentialHook
+        if not isinstance(h, AlignDevicesHook) or not h.offload or h.weights_map is None:
+            continue
+        current = dict(
+            named_module_tensors(module, include_buffers=True, recurse=h.place_submodules))
+        for name in [n for n in h.original_devices if n not in current]:
+            del h.original_devices[name]
+        default_device = next((d for d in h.original_devices.values() if str(d) != "meta"),
+                              torch.device("cpu"))
+        for name, tensor in current.items():
+            if name not in h.original_devices and tensor.is_meta and name in h.weights_map:
+                h.original_devices[name] = default_device
+
+
 def remove_hooks(model: torch.nn.Module) -> torch.nn.Module:
 
     for module in model.modules():
@@ -335,6 +358,7 @@ def remove_hooks(model: torch.nn.Module) -> torch.nn.Module:
                 del module.allocate_params
             if hasattr(module, "offload_params"):
                 del module.offload_params
+            _sync_restored_tensors(module)
     remove_hook_from_module(model, recurse=True)
     # accelerate restores the original forward as an instance attribute: drop it when it is just the
     # class forward, so that the module (e.g., when traced by dynamo) is the same as before the hooks.
