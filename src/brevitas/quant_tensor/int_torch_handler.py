@@ -282,19 +282,39 @@ def max_acc_bit_width_linear(input_bit_width, weight_bit_width, weight_shape, *a
     return max_output_bit_width
 
 
+CONVTRANSPOSE_ARG_NAMES = ('stride', 'padding', 'output_padding', 'groups', 'dilation')
+
+
 def max_acc_bit_width_convtransposeNd(
         input_bit_width, weight_bit_width, weight_shape, *args, **kwargs):
-    stride = kwargs['stride']
+    # Same arguments as F.conv_transpose{1,2,3}d after (input, weight, bias), by position or name
+    params = dict(zip(CONVTRANSPOSE_ARG_NAMES, args))
+    params.update(kwargs)
+    num_spatial_dims = len(weight_shape) - 2
+
+    def per_dim(value):
+        # PyTorch broadcasts an int, or a sequence with a single element, to every spatial dim
+        value = (value,) if isinstance(value, int) else tuple(value)
+        return value * num_spatial_dims if len(value) == 1 else value
+
+    stride = per_dim(params.get('stride', 1))
+    dilation = per_dim(params.get('dilation', 1))
+    groups = params.get('groups', 1)
     max_uint_input = max_int(bit_width=input_bit_width, signed=False, narrow_range=False)
     max_kernel_val = max_int(bit_width=weight_bit_width, signed=False, narrow_range=False)
-    out_channel = weight_shape[1]
+    # The weight of a transposed convolution has shape
+    # (in_channels, out_channels // groups, *kernel_shape), and every output element
+    # accumulates over the input channels of its group.
+    in_channel = weight_shape[0] // groups
     kernel_shape = weight_shape[2:]
 
-    patch_size = 0
-    for s, k in zip(stride, kernel_shape):
-        patch_size += max(math.ceil(k / s), 1)
+    # Along each spatial dimension, at most ceil(k / (s / gcd(s, d))) kernel taps land on the same
+    # output position. The taps of the different dimensions combine multiplicatively.
+    patch_size = 1
+    for s, k, d in zip(stride, kernel_shape, dilation):
+        patch_size *= max(math.ceil(k * math.gcd(s, d) / s), 1)
 
-    max_uint_output = max_uint_input * max_kernel_val * patch_size * out_channel
+    max_uint_output = max_uint_input * max_kernel_val * patch_size * in_channel
     max_output_bit_width = ceil_ste(torch.log2(max_uint_output))
     return max_output_bit_width
 
