@@ -1,8 +1,11 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 
+from copy import deepcopy
+
 from accelerate.hooks import add_hook_to_module
 from accelerate.hooks import AlignDevicesHook
+from accelerate.hooks import attach_align_device_hook
 from accelerate.hooks import remove_hook_from_module
 from accelerate.utils import OffloadedWeightsLoader
 from accelerate.utils import PrefixedDataset
@@ -11,9 +14,13 @@ import pytest
 import torch
 from torch import nn
 
+from brevitas import config
+from brevitas.graph.calibrate import calibration_mode
+from brevitas.nn import QuantIdentity
 from brevitas.nn import QuantLinear
 from brevitas.quant.scaled_int import Int8ActPerTensorFloat
 from brevitas.quant.scaled_int import Int8WeightPerTensorFloat
+from brevitas.quant.shifted_scaled_int import ShiftedUint8ActPerTensorFloat
 from brevitas.utils.torch_utils import materialized_params
 from brevitas_examples.common.accelerate_utils.accelerate import align_input
 from brevitas_examples.common.accelerate_utils.accelerate import allocate_params
@@ -176,3 +183,36 @@ def test_materialized_params_keeps_values_across_forwards_while_offloaded():
         assert torch.equal(layer.scale.value, new_value)
     assert layer.scale.value.is_meta
     assert torch.equal(weights.state_dict['scale.value'], new_value)
+
+
+@pytest.mark.skipif(
+    config.JIT_ENABLED,
+    reason="accelerate cannot offload the TorchScript modules of the quantizers")
+def test_calibration_of_offloaded_activation_quantizer():
+    # The calibrated scale and zero point are written to their value at the end of calibration,
+    # outside of any forward: on an offloaded quantizer they must reach the offloaded copy
+    torch.manual_seed(0)
+    reference = QuantIdentity(ShiftedUint8ActPerTensorFloat)
+    offloaded = deepcopy(reference)
+    # As offload_model does: full state dict, a hook on each module with parameters
+    config._FULL_STATE_DICT = True
+    try:
+        weights = OffloadedWeightsLoader(
+            state_dict={
+                k: v.clone() for k, v in offloaded.state_dict().items()})
+    finally:
+        config._FULL_STATE_DICT = False
+    attach_align_device_hook(offloaded, execution_device='cpu', offload=True, weights_map=weights)
+    for module in offloaded.modules():
+        if hasattr(module, '_hf_hook'):
+            module.allocate_params = allocate_params
+            module.offload_params = offload_params
+
+    data = [torch.randn(4, 8) for _ in range(3)]
+    for model in (reference, offloaded):
+        with torch.no_grad(), calibration_mode(model):
+            for x in data:
+                model(x)
+    x = torch.randn(4, 8)
+    with torch.no_grad():
+        assert torch.equal(offloaded(x), reference(x))
