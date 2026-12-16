@@ -119,6 +119,26 @@ class QuantTensor(Tensor):
             raise RuntimeError("Value and metadata are on different devices")
         return value_device
 
+    @property
+    def is_per_tensor(self):
+        """Return whether every tensor-valued metadata field holds a single value."""
+        return all(
+            getattr(self, attribute).numel() == 1
+            for attribute in self._quant_tensor_metadata
+            if isinstance(getattr(self, attribute), Tensor))
+
+    def _layout_op(self, tensor_op, *args, **kwargs):
+        """
+        Apply an op that rearranges elements across dimensions (e.g. view, flatten).
+
+        Per-tensor metadata is unaffected by such ops, else the metadata layout no longer matches the value, so the dequantized
+        Tensor is returned.
+        """
+        value = tensor_op(self.value, *args, **kwargs)
+        if self.is_per_tensor:
+            return self.set(value=value)
+        return value
+
     def set(self, **kwargs):
         """
         Create a new QuantTensor with some fields replaced.
@@ -245,6 +265,11 @@ class GroupwiseQuantTensorMixin:
     @property
     def dequant_shape(self):
         return self._dequant_shape
+
+    @property
+    def is_per_tensor(self):
+        # Storage is grouped, so the expanded value cannot be stored back as-is.
+        return False
 
     def expand(self, expand_metadata=True):
         """Expand grouped storage and optionally its quantization metadata."""
@@ -395,13 +420,13 @@ class IntMixin:
             raise RuntimeError("Signs are different")
 
     def view(self, *args, **kwargs):
-        return self.set(value=self.value.view(*args, **kwargs))
+        return self._layout_op(Tensor.view, *args, **kwargs)
 
     def reshape(self, *args, **kwargs):
-        return self.set(value=self.value.reshape(*args, **kwargs))
+        return self._layout_op(Tensor.reshape, *args, **kwargs)
 
     def flatten(self, *args, **kwargs):
-        return self.set(value=self.value.flatten(*args, **kwargs))
+        return self._layout_op(Tensor.flatten, *args, **kwargs)
 
     def transpose(self, *args, **kwargs):
         value = self.value.transpose(*args, **kwargs)
@@ -546,13 +571,13 @@ class FloatMixin:
             raise RuntimeError("Signs are different")
 
     def view(self, *args, **kwargs):
-        return self.set(value=self.value.view(*args, **kwargs))
+        return self._layout_op(Tensor.view, *args, **kwargs)
 
     def reshape(self, *args, **kwargs):
-        return self.set(value=self.value.reshape(*args, **kwargs))
+        return self._layout_op(Tensor.reshape, *args, **kwargs)
 
     def flatten(self, *args, **kwargs):
-        return self.set(value=self.value.flatten(*args, **kwargs))
+        return self._layout_op(Tensor.flatten, *args, **kwargs)
 
     def transpose(self, *args, **kwargs):
         value = self.value.transpose(*args, **kwargs)
