@@ -50,3 +50,38 @@ def test_remove_hooks_after_align_input():
 
     assert not any(hasattr(module, "_hf_hook") for module in model.modules())
     assert_quantization_is_intact(model)
+
+
+class _Block(nn.Module):
+
+    def __init__(self):
+        super().__init__()
+        self.linear = nn.Linear(4, 4)
+
+    def forward(self, x):
+        return self.linear(x)
+
+
+class _BlockModel(nn.Module):
+    _no_split_modules = ["_Block"]
+
+    def __init__(self):
+        super().__init__()
+        self.blocks = nn.ModuleList([_Block() for _ in range(2)])
+
+    def forward(self, x):
+        for block in self.blocks:
+            x = block(x)
+        return x
+
+
+def test_align_input_hooks_the_blocks():
+    # With a single device, the blocks are hooked too, so that calling a block directly (e.g., in
+    # block-wise GPxQ) moves its inputs to the execution device
+    model = _BlockModel()
+    align_input(model, {"": "cpu"})
+    for block in model.blocks:
+        assert str(block._hf_hook.execution_device) == "cpu"
+    assert not hasattr(model.blocks[0].linear, "_hf_hook")
+    remove_hooks(model)
+    assert not any(hasattr(module, "_hf_hook") for module in model.modules())

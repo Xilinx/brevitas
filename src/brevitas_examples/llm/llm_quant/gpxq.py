@@ -43,8 +43,6 @@ def _gptq_block_optimization_callback(
         _unused_context_manager):
     for _ in tqdm(range(gptq.num_layers), desc="Layers", leave=False):
         for args, kwargs in zip(cached_args, cached_kwargs):
-            args = send_to_device(args, 'cuda')
-            kwargs = send_to_device(kwargs, 'cuda')
             gptq.model(*args, **kwargs)
         gptq.update()
 
@@ -57,8 +55,6 @@ def _magr_block_optimization_callback(
         _unused_cached_kwargs,
         _unused_context_manager):
     for args, kwargs in zip(cached_args, cached_kwargs):
-        args = send_to_device(args, 'cuda')
-        kwargs = send_to_device(kwargs, 'cuda')
         magr.model(*args, **kwargs)
     magr.update()
 
@@ -77,16 +73,12 @@ def _gpfq_or_qronos_block_optimization_callback(
                 float_cached_args,
                 float_cached_kwargs):
             # Run the quantized pass first. GPFQ and Qronos store its input.
-            quant_args = send_to_device(quant_args, 'cuda')
-            quant_kwargs = send_to_device(quant_kwargs, 'cuda')
             gpxq.model(*quant_args, **quant_kwargs)
             # Run the float pass second. GPFQ and Qronos use the input pair to update G.
             # NOTE: gpxq_mode inherits from quantization_status_manager. gpfq_mode makes
             # the inherited manager a no-op (see graph/gpfq.py), so it does not interact
             # with this manager. This manager disables quantization only for the float pass.
             with disable_quantization_cm:
-                float_args = send_to_device(float_args, 'cuda')
-                float_kwargs = send_to_device(float_kwargs, 'cuda')
                 gpxq.model(*float_args, **float_kwargs)
         # Update after all input pairs are available for the current layer.
         gpxq.update()
@@ -198,8 +190,6 @@ def _block_optimization(
                     partial(_intercept_output, cached_args=quant_cached_args), with_kwargs=True)
                 for args, kwargs in zip(past_quant_cached_args, quant_cached_kwargs):
                     try:
-                        args = send_to_device(args, 'cuda')
-                        kwargs = send_to_device(kwargs, 'cuda')
                         block(*args, **kwargs)
                     except StopFwdException:
                         pass
@@ -219,8 +209,6 @@ def _block_optimization(
             with disable_quantization_cm:
                 for args, kwargs in zip(past_float_cached_args, past_float_cached_kwargs):
                     try:
-                        args = send_to_device(args, 'cuda')
-                        kwargs = send_to_device(kwargs, 'cuda')
                         block(*args, **kwargs)
                     except StopFwdException:
                         pass

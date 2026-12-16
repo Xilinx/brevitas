@@ -38,6 +38,17 @@ def align_input(model, device_map):
     hook = AlignDevicesHook(
         execution_device=main_device, io_same_device=True, skip_keys=None, tied_params_map=None)
     add_hook_to_module(model, hook)
+    # As dispatch_model does when several devices are used, the blocks of the model (e.g., the decoder
+    # layers) are hooked too, so that code calling a block directly (e.g., block-wise GPxQ) gets its
+    # inputs on the execution device
+    block_classes = set(getattr(model, "_no_split_modules", None) or [])
+    skip_keys = getattr(model, "_skip_keys_device_placement", None)
+    for module in model.modules():
+        if module is not model and type(module).__name__ in block_classes:
+            add_hook_to_module(
+                module,
+                AlignDevicesHook(
+                    execution_device=main_device, skip_keys=skip_keys, tied_params_map=None))
     return model
 
 
