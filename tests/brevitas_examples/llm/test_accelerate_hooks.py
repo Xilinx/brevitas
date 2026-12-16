@@ -195,13 +195,14 @@ def test_calibration_of_offloaded_activation_quantizer():
     reference = QuantIdentity(ShiftedUint8ActPerTensorFloat)
     offloaded = deepcopy(reference)
     # As offload_model does: full state dict, a hook on each module with parameters
+    full_state_dict = config._FULL_STATE_DICT
     config._FULL_STATE_DICT = True
     try:
         weights = OffloadedWeightsLoader(
             state_dict={
                 k: v.clone() for k, v in offloaded.state_dict().items()})
     finally:
-        config._FULL_STATE_DICT = False
+        config._FULL_STATE_DICT = full_state_dict
     attach_align_device_hook(offloaded, execution_device='cpu', offload=True, weights_map=weights)
     for module in offloaded.modules():
         if hasattr(module, '_hf_hook'):

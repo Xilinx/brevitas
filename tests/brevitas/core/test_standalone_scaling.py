@@ -38,15 +38,17 @@ def test_runtime_stats_full_state_dict_keeps_value():
     modules = [
         m for m in quant.modules()
         if isinstance(m, (ParameterFromRuntimeStatsScaling, ParameterFromRuntimeZeroPoint))]
-    assert {type(m) for m in modules
-           } == {ParameterFromRuntimeStatsScaling, ParameterFromRuntimeZeroPoint}
-    for module in modules:
-        assert 'value' not in module.state_dict()
-        config._FULL_STATE_DICT = True
-        try:
-            assert 'value' in module.state_dict()
-        finally:
+    types = {type(m) for m in modules}
+    assert types == {ParameterFromRuntimeStatsScaling, ParameterFromRuntimeZeroPoint}
+    full_state_dict = config._FULL_STATE_DICT
+    try:
+        for module in modules:
             config._FULL_STATE_DICT = False
+            assert 'value' not in module.state_dict()
+            config._FULL_STATE_DICT = True
+            assert 'value' in module.state_dict()
+    finally:
+        config._FULL_STATE_DICT = full_state_dict
 
 
 @torch.no_grad()
