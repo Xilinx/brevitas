@@ -83,10 +83,14 @@ def set_collect_stats_to_average(module: nn.Module) -> None:
 
 
 def finalize_collect_stats(module: nn.Module) -> None:
+    # If the module is offloaded with accelerate, its value is on the meta device: it is materialized
+    # so that the collected statistics are written to it, and saved in the offloaded copy
     if hasattr(module, 'init_scale'):
-        module.init_scale()
+        with materialized_params(module):
+            module.init_scale()
     elif hasattr(module, 'init_zp'):
-        module.init_zp()
+        with materialized_params(module):
+            module.init_zp()
 
 
 class bias_correction_mode:

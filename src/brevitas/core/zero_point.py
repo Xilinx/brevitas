@@ -220,7 +220,7 @@ class ParameterFromRuntimeZeroPoint(brevitas.jit.ScriptModule):
         # Avoid saving the buffer
         del output_dict[prefix + 'buffer']
         # Avoid saving the init value
-        if self.counter == 0:
+        if self.counter == 0 and not config._FULL_STATE_DICT:
             del output_dict[prefix + 'value']
         # Save buffer into value for any non-zero number of collection steps
         elif self.counter <= self.collect_stats_steps:

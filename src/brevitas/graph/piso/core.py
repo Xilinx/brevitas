@@ -581,14 +581,17 @@ class PiSOLayerHandler():
         self.single_forward = single_forward
         self.matrix_dtype = matrix_dtype
 
-        dim = self.layer.weight.shape[1]
-        self.H = torch.zeros((1, dim, dim),
-                             device=self.layer.weight.device,
-                             dtype=self.matrix_dtype)
+        # Covariance matrices, allocated at the first batch (see compute_iterative_XtX)
+        self.H = self.G = None
         self.nsamples = 0
         self.nsamples_G = 0
-        self.G = torch.zeros_like(self.H) if self.scale_optimizer.cross_act_objective else None
         self.quant_input = None
+
+    def _allocate_covariances(self, device):
+        # H, and the cross-covariance G for the cross-activation objective
+        dim = self.layer.weight.shape[1]
+        self.H = torch.zeros((1, dim, dim), device=device, dtype=self.matrix_dtype)
+        self.G = torch.zeros_like(self.H) if self.scale_optimizer.cross_act_objective else None
 
     def compute_iterative_XtX(self, module, input, current_layer):
         # Accumulate H = X_tilde^T X_tilde as a running mean over batches. For the
@@ -597,6 +600,10 @@ class PiSOLayerHandler():
         current_layer.layer_names.add(self.name)
 
         inp_processed = self.process_input(input)
+        if self.H is None:
+            # On the device of the inputs: this runs in a forward pre-hook, where the weight of a
+            # layer offloaded with accelerate is still on the meta device
+            self._allocate_covariances(inp_processed.device)
         if self.scale_optimizer.cross_act_objective:
             if self.quant_input is not None:
                 raise RuntimeError(

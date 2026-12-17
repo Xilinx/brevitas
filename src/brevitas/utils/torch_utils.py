@@ -125,8 +125,14 @@ class materialized_params:
 
     Modules offloaded by `offload_model` (brevitas_examples) hold their parameters on the meta device
     and expose `allocate_params` / `offload_params`. On enter, the parameters are loaded on the
-    execution device; on exit, also on early returns and exceptions, their current values are
-    written back to the offloaded copy and released.
+    execution device. On exit, also on early returns and exceptions, `offload_params` writes their
+    current values back to the offloaded copy (`update_internal_dict`) and releases them.
+
+    Within the block, the accelerate hooks of the loaded modules and of their submodules (e.g., the
+    weight quantizer of a layer) are suspended. Otherwise each forward in the block would reload the
+    parameters from the offloaded copy, discarding the values written since they were loaded, and
+    move them back to the meta device: writing back after each forward (as `update_internal_dict`
+    does in the LLM entry point) cannot prevent the reload, which happens first.
 
     Modules are left in the state they had on enter: modules that are not offloaded, or whose
     parameters are already materialized (e.g. by an enclosing block), are neither loaded nor released.
@@ -142,11 +148,19 @@ class materialized_params:
         for module in self.modules:
             if hasattr(module, 'allocate_params') and any(p.is_meta for p in module.parameters()):
                 module.allocate_params(module)
-                self.materialized.append(module)
+                hooks = [
+                    m._hf_hook
+                    for m in module.modules()
+                    if getattr(getattr(m, '_hf_hook', None), 'offload', False)]
+                for hook in hooks:
+                    hook.offload = False
+                self.materialized.append((module, hooks))
         return self
 
     def __exit__(self, type, value, traceback):
-        for module in reversed(self.materialized):
+        for module, hooks in reversed(self.materialized):
+            for hook in hooks:
+                hook.offload = True
             if hasattr(module, 'offload_params'):
                 module.offload_params(module)
         self.materialized = []

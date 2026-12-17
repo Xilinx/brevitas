@@ -3,9 +3,12 @@
 
 """Tests for the PiSO grid builders, proxy-accessor grid helpers, stored-scale
 accessors and ordering helper (brevitas.graph.piso.utils)."""
+from types import SimpleNamespace
+
 import pytest
 import torch
 
+from brevitas.graph.piso.core import PiSOLayerHandler
 from brevitas.graph.piso.core import ScaleOptimizer
 from brevitas.graph.piso.utils import _build_grid
 from brevitas.graph.piso.utils import _get_base_scale
@@ -278,3 +281,22 @@ def test_scale_optimizer_rejects_offloaded_layer():
     optimizer = ScaleOptimizer(solver_device='cpu', hessian_mode='diagonal')
     with pytest.raises(RuntimeError, match="meta device"):
         optimizer.single_layer_update(layer, torch.eye(8).unsqueeze(0))
+
+
+def test_layer_handler_offloaded_layer_allocates_covariance_on_input_device():
+    # An offloaded layer has its weight on the meta device: the covariance matrices are allocated at
+    # the first batch, on the device of the inputs, and accumulate the same values as for a layer on
+    # a real device
+    weight_quant = Int8WeightPerChannelFloat.let(
+        scaling_impl_type=ScalingImplType.PARAMETER_FROM_STATS)
+    layers = [qnn.QuantLinear(8, 4, bias=False, weight_quant=weight_quant) for _ in range(2)]
+    layers[1].to_empty(device='meta')
+    optimizer = ScaleOptimizer(solver_device='cpu', hessian_mode='diagonal')
+    handlers = [
+        PiSOLayerHandler(layer, 'layer', True, torch.float32, optimizer) for layer in layers]
+    assert all(handler.H is None for handler in handlers)
+    inp = torch.randn(2, 5, 8)
+    for handler in handlers:
+        handler.compute_iterative_XtX(handler.layer, (inp,), SimpleNamespace(layer_names=set()))
+    assert handlers[1].H.device == inp.device
+    assert torch.equal(handlers[1].H, handlers[0].H)

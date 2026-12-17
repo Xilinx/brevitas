@@ -327,6 +327,31 @@ def offload_call_function(model: torch.fx.GraphModule, device_map: Dict):
     model.graph.lint()
 
 
+def _sync_restored_tensors(module: torch.nn.Module) -> None:
+    """Align the list of tensors that accelerate restores when removing an offloading hook with the
+    module's current tensors.
+
+    When a hook is removed, accelerate restores from the offloaded copy exactly the tensors the
+    module had when the hook was attached (`hook.original_devices`). `update_internal_dict` keeps
+    the values in the offloaded copy up to date, but not that list: a tensor added while hooked (e.g.
+    the bias registered by bias correction, whose value `update_internal_dict` already wrote) would
+    not be restored and stay on the meta device, and a tensor removed in the meantime (e.g.
+    `weight_orig`, by `remove_weight_orig`) would make the restore fail."""
+    hook = module._hf_hook
+    for h in getattr(hook, "hooks", [hook]):  # SequentialHook
+        if not isinstance(h, AlignDevicesHook) or not h.offload or h.weights_map is None:
+            continue
+        current = dict(
+            named_module_tensors(module, include_buffers=True, recurse=h.place_submodules))
+        for name in [n for n in h.original_devices if n not in current]:
+            del h.original_devices[name]
+        default_device = next((d for d in h.original_devices.values() if str(d) != "meta"),
+                              torch.device("cpu"))
+        for name, tensor in current.items():
+            if name not in h.original_devices and tensor.is_meta and name in h.weights_map:
+                h.original_devices[name] = default_device
+
+
 def remove_hooks(model: torch.nn.Module) -> torch.nn.Module:
 
     for module in model.modules():
@@ -335,6 +360,7 @@ def remove_hooks(model: torch.nn.Module) -> torch.nn.Module:
                 del module.allocate_params
             if hasattr(module, "offload_params"):
                 del module.offload_params
+            _sync_restored_tensors(module)
     remove_hook_from_module(model, recurse=True)
     # accelerate restores the original forward as an instance attribute: drop it when it is just the
     # class forward, so that the module (e.g., when traced by dynamo) is the same as before the hooks.
@@ -408,6 +434,37 @@ def calc_cpu_device_map(absolute_mem_margin: float = 2.0 * 1e9,
     return cpu_device_map
 
 
+# We attach these functions to the hooked modules for convenience when modifying parameters during PTQ (e.g. SmoothQuant).
+# Attaching these functions allows use to fix a bug in accelerate with offloading to RAM/disk where even though a submodule parameter is updated, it is actually not updated in the AlignDevicesHook `weights_map` and thus
+# the update is ignored elsewhere.
+# TODO: Fix this bug directly in accelerate. https://github.com/huggingface/accelerate/pull/2214 would fix the bug for RAM offliading.
+def allocate_params(module):
+    """
+    This function calls the pre_forward function of the _hf_hook, making sure parameters are on
+    the selected device, rather than on the meta device.
+    """
+    if module._hf_hook.offload is False:
+        return
+    # When quantizing and retrieving parameters (e.g., during GPTQ), we want to recurse through
+    # all the submodules
+    for m in module.modules():
+        if hasattr(m, "_hf_hook"):
+            m._hf_hook.pre_forward(m)
+
+
+def offload_params(module):
+    """
+    This functions moves the parameters back to the meta device, after making sure to update the
+    internal state dict with the most recent values.
+    """
+    if module._hf_hook.offload is False:
+        return
+    update_internal_dict(module)
+    for m in module.modules():
+        if hasattr(m, "_hf_hook"):
+            m._hf_hook.post_forward(m, torch.tensor([]))
+
+
 def offload_model(
     model: torch.nn.Module,
     gpu_device_map: Optional[Dict[int, float]] = None,
@@ -449,35 +506,6 @@ def offload_model(
     config._FULL_STATE_DICT = False
     if "disk" in model.hf_device_map.values():
         raise ValueError("Disk offload is not supported with quantization.")
-
-    # We attach these functions to the hooked modules for convenience when modifying parameters during PTQ (e.g. SmoothQuant).
-    # Attaching these functions allows use to fix a bug in accelerate with offloading to RAM/disk where even though a submodule parameter is updated, it is actually not updated in the AlignDevicesHook `weights_map` and thus
-    # the update is ignored elsewhere.
-    # TODO: Fix this bug directly in accelerate. https://github.com/huggingface/accelerate/pull/2214 would fix the bug for RAM offliading.
-    def allocate_params(module):
-        """
-        This function calls the pre_forward function of the _hf_hook, making sure parameters are on
-        the selected device, rather than on the meta device.
-        """
-        if module._hf_hook.offload is False:
-            return
-        # When quantizing and retrieving parameters (e.g., during GPTQ), we want to recurse through
-        # all the submodules
-        for m in module.modules():
-            if hasattr(m, "_hf_hook"):
-                m._hf_hook.pre_forward(m)
-
-    def offload_params(module):
-        """
-        This functions moves the parameters back to the meta device, after making sure to update the
-        internal state dict with the most recent values.
-        """
-        if module._hf_hook.offload is False:
-            return
-        update_internal_dict(module)
-        for m in module.modules():
-            if hasattr(m, "_hf_hook"):
-                m._hf_hook.post_forward(m, torch.tensor([]))
 
     for module in model.modules():
         if hasattr(module, "_hf_hook"):
