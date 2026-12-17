@@ -283,9 +283,10 @@ def test_scale_optimizer_rejects_offloaded_layer():
         optimizer.single_layer_update(layer, torch.eye(8).unsqueeze(0))
 
 
-def test_layer_handler_offloaded_layer_allocates_hessian_on_input_device():
-    # An offloaded layer has its weight on the meta device: the Hessian must be allocated on the
-    # device of the inputs, and accumulate the same values as for a layer on a real device
+def test_layer_handler_offloaded_layer_allocates_covariance_on_input_device():
+    # An offloaded layer has its weight on the meta device: the covariance matrices are allocated at
+    # the first batch, on the device of the inputs, and accumulate the same values as for a layer on
+    # a real device
     weight_quant = Int8WeightPerChannelFloat.let(
         scaling_impl_type=ScalingImplType.PARAMETER_FROM_STATS)
     layers = [qnn.QuantLinear(8, 4, bias=False, weight_quant=weight_quant) for _ in range(2)]
@@ -293,7 +294,7 @@ def test_layer_handler_offloaded_layer_allocates_hessian_on_input_device():
     optimizer = ScaleOptimizer(solver_device='cpu', hessian_mode='diagonal')
     handlers = [
         PiSOLayerHandler(layer, 'layer', True, torch.float32, optimizer) for layer in layers]
-    assert handlers[1].H is None
+    assert all(handler.H is None for handler in handlers)
     inp = torch.randn(2, 5, 8)
     for handler in handlers:
         handler.compute_iterative_XtX(handler.layer, (inp,), SimpleNamespace(layer_names=set()))

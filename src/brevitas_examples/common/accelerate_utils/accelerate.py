@@ -328,13 +328,15 @@ def offload_call_function(model: torch.fx.GraphModule, device_map: Dict):
 
 
 def _sync_restored_tensors(module: torch.nn.Module) -> None:
-    """Align the tensors that accelerate restores when removing an offloading hook with the module's
-    current tensors.
+    """Align the list of tensors that accelerate restores when removing an offloading hook with the
+    module's current tensors.
 
     When a hook is removed, accelerate restores from the offloaded copy exactly the tensors the
-    module had when the hook was attached (`hook.original_devices`). Tensors added while the module
-    was hooked (e.g., a bias registered by bias correction) would stay on the meta device, and
-    tensors removed in the meantime (e.g., `weight_orig`) would make the restore fail."""
+    module had when the hook was attached (`hook.original_devices`). `update_internal_dict` keeps
+    the values in the offloaded copy up to date, but not that list: a tensor added while hooked (e.g.
+    the bias registered by bias correction, whose value `update_internal_dict` already wrote) would
+    not be restored and stay on the meta device, and a tensor removed in the meantime (e.g.
+    `weight_orig`, by `remove_weight_orig`) would make the restore fail."""
     hook = module._hf_hook
     for h in getattr(hook, "hooks", [hook]):  # SequentialHook
         if not isinstance(h, AlignDevicesHook) or not h.offload or h.weights_map is None:

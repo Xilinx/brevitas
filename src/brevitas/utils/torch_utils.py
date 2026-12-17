@@ -125,18 +125,19 @@ class materialized_params:
 
     Modules offloaded by `offload_model` (brevitas_examples) hold their parameters on the meta device
     and expose `allocate_params` / `offload_params`. On enter, the parameters are loaded on the
-    execution device; on exit, also on early returns and exceptions, their current values are
-    written back to the offloaded copy and released.
+    execution device. On exit, also on early returns and exceptions, `offload_params` writes their
+    current values back to the offloaded copy (`update_internal_dict`) and releases them.
+
+    Within the block, the accelerate hooks of the loaded modules and of their submodules (e.g., the
+    weight quantizer of a layer) are suspended. Otherwise each forward in the block would reload the
+    parameters from the offloaded copy, discarding the values written since they were loaded, and
+    move them back to the meta device: writing back after each forward (as `update_internal_dict`
+    does in the LLM entry point) cannot prevent the reload, which happens first.
 
     Modules are left in the state they had on enter: modules that are not offloaded, or whose
     parameters are already materialized (e.g. by an enclosing block), are neither loaded nor released.
     In particular, a nested block does not reload the parameters, which would discard the values
     written since they were loaded.
-
-    Within the block, forwards of the loaded modules and of their submodules (e.g., the weight
-    quantizer of a layer) keep using the materialized parameters: their accelerate hooks are
-    prevented from reloading them from the offloaded copy, which would discard the values written
-    in the block, and from moving them back to the meta device after each forward.
     """
 
     def __init__(self, *modules: torch.nn.Module):
