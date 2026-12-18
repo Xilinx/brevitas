@@ -119,11 +119,19 @@ def test_qronos_handoff_keeps_natural_order_and_transposes_g():
 
     qronos.single_layer_update()
 
-    assert torch.equal(recorder.H, H)
+    # Do not require H to stay unchanged. Qronos can damp its diagonal before an
+    # interleaved handoff. Keep the off-diagonal entries unchanged to preserve the
+    # natural column order.
+    off_diagonal = ~torch.eye(D, dtype=torch.bool)
+    assert torch.equal(recorder.H[off_diagonal], H[off_diagonal])
     # The grid optimizer expects G = X_tilde^T X, the transpose of what Qronos
     # accumulates. Qronos adds its damping to the diagonal of G before the hook.
-    off_diagonal = ~torch.eye(D, dtype=torch.bool)
     assert torch.equal(recorder.G[off_diagonal], G.T[off_diagonal])
+    # Qronos provides both H and G. Equal diagonal damping is required by construction.
+    H_damp = recorder.H.diag() - H.diag()
+    G_damp = recorder.G.diag() - G.T.diag()
+    assert torch.all(H_damp > 0)
+    torch.testing.assert_close(H_damp, G_damp)
 
 
 @pytest.mark.parametrize("algorithm_class", [GPTQ, Qronos])

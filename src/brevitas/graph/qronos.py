@@ -153,6 +153,8 @@ class Qronos(GPFQ):
                 self.iH[group_index, diag, diag] += damp[group_index]
                 self.iH[group_index] = torch.linalg.cholesky(self.iH[group_index])
                 self.iH[group_index] = torch.cholesky_inverse(self.iH[group_index])
+                # Apply equal damping to H and G to keep mismatched grid optimization stable.
+                self.H[group_index, diag, diag] += damp[group_index]
                 self.G[group_index, diag, diag] += damp[group_index]
         except LinAlgError:
             warnings.warn(
