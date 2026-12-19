@@ -622,6 +622,9 @@ def dynamo_required(args: Namespace):
 
 
 def validate(args: Namespace, extra_args: Optional[List[str]] = None) -> None:
+    from brevitas_examples.llm.gguf_export import base_quantizers
+
+    base_quantizers.GGUF_SCALING_MIN_VAL = args.scaling_min_val
     assert args.eval_top_k > 0, 'Error: eval_top_k must be positive.'
     # --optimize-rotations is a deprecated alias for --fine-tune
     if args.optimize_rotations:
