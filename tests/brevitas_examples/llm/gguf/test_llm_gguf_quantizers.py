@@ -11,6 +11,7 @@ import torch
 from brevitas.core.stats.stats_op import MSE
 import brevitas.nn as qnn
 from brevitas_examples.common.generative.quantizers import QUANTIZERS_REGISTRY
+from brevitas_examples.llm.gguf_export import base_quantizers
 from brevitas_examples.llm.gguf_export.base_quantizers import GGUFQ2_KWeightQuant
 from brevitas_examples.llm.gguf_export.base_quantizers import GGUFQ3_KWeightQuant
 from brevitas_examples.llm.gguf_export.base_quantizers import GGUFQ4_0WeightQuant
@@ -23,6 +24,8 @@ import brevitas_examples.llm.gguf_export.custom_quantizers  # noqa: F401
 from brevitas_examples.llm.gguf_export.export import _enable_gguf_export_caching
 from brevitas_examples.llm.gguf_export.export import _restore_gguf_export_caching
 from brevitas_examples.llm.gguf_export.quant import ggml_quant
+from brevitas_examples.llm.llm_args import create_args_parser
+from brevitas_examples.llm.llm_args import validate
 from tests.marker import jit_disabled_for_local_loss
 
 from .common import *
@@ -73,6 +76,22 @@ def _select_weight_quant(weight_quant, module, name):
     if isinstance(weight_quant, type):
         return weight_quant
     return weight_quant(module, name)
+
+
+@pytest.mark.llm
+@pytest.mark.parametrize('scaling_min_val', [3e-3, 5e-6])
+def test_cli_scaling_min_val_reaches_gguf_quantizers(monkeypatch, scaling_min_val):
+    """Verify that the CLI minimum reaches each Q2_K scale."""
+    monkeypatch.setattr(base_quantizers, 'GGUF_SCALING_MIN_VAL', 1e-10)
+    args = create_args_parser().parse_args(['--scaling-min-val', str(scaling_min_val)])
+
+    validate(args)
+
+    module = torch.nn.Linear(256, 8)
+    quantizer = GGUFQ2_KWeightQuant.let(module=module)
+    assert quantizer.scaling_min_val == scaling_min_val
+    assert quantizer.scaling_quant.let(module=module).scaling_min_val == scaling_min_val
+    assert quantizer.zp_quant.let(module=module).scaling_min_val == scaling_min_val
 
 
 @pytest.mark.llm
