@@ -3,6 +3,7 @@
 
 import copy
 from functools import wraps
+from typing import List
 from typing import Optional
 from typing import Tuple
 
@@ -77,6 +78,30 @@ def torch_partial_deepcopy(model):
     return model_copy
 
 
+def _kth_from_end(x: torch.Tensor,
+                  n: int,
+                  dim: int,
+                  largest: bool,
+                  min_chunk_size: int = 1048576) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Return the n-th largest (or smallest) values along ``dim``, with ``dim`` kept.
+
+    The search runs on one chunk at a time, since topk needs several times the memory of its input.
+    """
+    chunk_size = max(min_chunk_size, 16 * n)
+    values_list: List[torch.Tensor] = []
+    indices_list: List[torch.Tensor] = []
+    start = 0
+    for chunk in x.split(chunk_size, dim=dim):
+        size = chunk.size(dim)
+        values, indices = torch.topk(chunk, min(n, size), dim=dim, largest=largest)
+        values_list.append(values)
+        indices_list.append(indices + start)
+        start += size
+    values, indices = torch.topk(torch.cat(values_list, dim=dim), n, dim=dim, largest=largest)
+    last = indices.narrow(dim, n - 1, 1)
+    return values.narrow(dim, n - 1, 1), torch.cat(indices_list, dim=dim).gather(dim, last)
+
+
 def kthvalue(
     x: torch.Tensor,
     k: int,
@@ -100,10 +125,18 @@ def kthvalue(
         x = x.type(torch.float32)
 
     # PyTorch specify None as default for `dim` but it breaks if we specifically pass None
-    if dim is not None:
-        x, indices = torch.kthvalue(x, k, dim=dim, keepdim=keepdim)
+    dim = -1 if dim is None else dim
+    size = x.size(dim) if x.dim() > 0 else 1
+    num_smallest, num_largest = k, size - k + 1
+    # Percentiles close to 0 or 100 are within a few values of an end of the sorted tensor. Finding
+    # only those values with topk is several times faster than partitioning the whole tensor.
+    if 0 < min(num_smallest, num_largest) <= size // 64:
+        x, indices = _kth_from_end(
+            x, min(num_smallest, num_largest), dim=dim, largest=num_largest < num_smallest)
+        if not keepdim:
+            x, indices = x.squeeze(dim), indices.squeeze(dim)
     else:
-        x, indices = torch.kthvalue(x, k, keepdim=keepdim)
+        x, indices = torch.kthvalue(x, k, dim=dim, keepdim=keepdim)
 
     if x.dtype != dtype:
         x = x.type(dtype)
