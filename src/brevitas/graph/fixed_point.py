@@ -85,6 +85,10 @@ class MoveSplitBatchNormBeforeCat(UntilFixedPointGraphTransform):
         return True
 
 
+def _calls_to(graph_model, target):
+    return [n for n in graph_model.graph.nodes if n.op == 'call_module' and n.target == target]
+
+
 class MergeBatchNorm(UntilFixedPointGraphTransform):
 
     DEFAULT_PATTERNS = ((nn.BatchNorm1d, nn.BatchNorm1d), (nn.BatchNorm2d, nn.BatchNorm2d),
@@ -112,11 +116,19 @@ class MergeBatchNorm(UntilFixedPointGraphTransform):
                 if matches_module_pattern(pattern, node, named_modules):
                     if len(node.args[0].users) > 1:
                         continue
+                    layer_calls = _calls_to(graph_model, node.args[0].target)
+                    bn_calls = _calls_to(graph_model, node.target)
+                    # A module can be called more than once. The weights can only absorb the batch
+                    # norm if every call to the layer goes into this batch norm, and nothing else does.
+                    layer_users = {user for call in layer_calls for user in call.users}
+                    if layer_users != set(bn_calls) or len(layer_calls) != len(bn_calls):
+                        continue
                     layer = named_modules[node.args[0].target]
-                    bn = named_modules[node.target]
+                    bn = named_modules.pop(node.target)
                     merge_bn(layer, bn, get_output_channel_dim(layer))
-                    node.replace_all_uses_with(node.args[0])
-                    graph_model.graph.erase_node(node)
+                    for bn_call in bn_calls:
+                        bn_call.replace_all_uses_with(bn_call.args[0])
+                        graph_model.graph.erase_node(bn_call)
                     del_module(graph_model, node.target)
         graph_model.recompile()
         graph_model.graph.lint()

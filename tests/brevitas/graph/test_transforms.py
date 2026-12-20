@@ -61,6 +61,69 @@ def test_rewriter_merge_bn(model_name: str, pretrained: bool):
         assert is_close
 
 
+class SharedConvSeparateBN(nn.Module):
+
+    def __init__(self):
+        super().__init__()
+        self.conv = nn.Conv2d(3, 8, 3, padding=1)
+        self.bn1 = nn.BatchNorm2d(8)
+        self.bn2 = nn.BatchNorm2d(8)
+
+    def forward(self, x):
+        return self.bn1(self.conv(x)) + self.bn2(self.conv(2 * x + 1))
+
+
+class SharedConvBN(nn.Module):
+
+    def __init__(self):
+        super().__init__()
+        self.conv = nn.Conv2d(3, 8, 3, padding=1)
+        self.bn = nn.BatchNorm2d(8)
+
+    def forward(self, x):
+        return self.bn(self.conv(x)) + self.bn(self.conv(2 * x + 1))
+
+
+class SharedConvOneBN(nn.Module):
+
+    def __init__(self):
+        super().__init__()
+        self.conv = nn.Conv2d(3, 8, 3, padding=1)
+        self.bn = nn.BatchNorm2d(8)
+
+    def forward(self, x):
+        return self.bn(self.conv(x)) + self.conv(2 * x + 1)
+
+
+class SharedBN(nn.Module):
+
+    def __init__(self):
+        super().__init__()
+        self.conv1 = nn.Conv2d(3, 8, 3, padding=1)
+        self.conv2 = nn.Conv2d(3, 8, 3, padding=1)
+        self.bn = nn.BatchNorm2d(8)
+
+    def forward(self, x):
+        return self.bn(self.conv1(x)) + self.bn(self.conv2(x))
+
+
+@pytest.mark.parametrize(
+    "model_class, bn_left", [(SharedConvSeparateBN, 2), (SharedConvBN, 0), (SharedConvOneBN, 1),
+                             (SharedBN, 1)])
+def test_merge_bn_shared_modules(model_class, bn_left):
+    torch.manual_seed(SEED)
+    model = model_class().double()
+    with torch.no_grad():
+        for _ in range(10):
+            model(torch.randn(8, 3, 8, 8).double())
+        model.eval()
+        inp = torch.randn(4, 3, 8, 8).double()
+        expected = model(inp)
+        graph_model = MergeBatchNorm().apply(symbolic_trace(model))
+        assert torch.allclose(graph_model(inp), expected)
+    assert sum(isinstance(m, nn.BatchNorm2d) for m in graph_model.modules()) == bn_left
+
+
 @pytest.mark.parametrize("dims", [1, 2, 3])
 def test_conv_merge_bn(dims):
 
