@@ -17,6 +17,7 @@ from brevitas.nn.quant_linear import QuantLinear
 from brevitas.quant.base import MSESymmetricScaleSubInjector
 from brevitas.quant.scaled_int import Int8WeightPerChannelFloatMSE
 # Use custom implementation of kthvalue as work around to (b)float16 kernel limitations
+from brevitas.utils.torch_utils import _kth_from_end
 from brevitas.utils.torch_utils import kthvalue
 from tests.conftest import SEED
 from tests.marker import jit_disabled_for_local_loss
@@ -115,6 +116,37 @@ class TestPercentile:
         low_result = torch.clamp(range[0], max=torch.tensor(0.0))
         expected_out = torch.abs(range[1] - low_result)
         assert torch.allclose(out, expected_out)
+
+
+class TestKthValue:
+
+    @pytest.mark.parametrize("k", [1, 5, 500, 996, 1000])
+    @pytest.mark.parametrize("dim", [None, 0, 1])
+    @pytest.mark.parametrize("keepdim", [False, True])
+    def test_matches_torch(self, k, dim, keepdim):
+        torch.manual_seed(SEED)
+        shape = (1000, 3) if dim == 0 else (3, 1000)
+        tensor = torch.randn(shape)
+        kwargs = {} if dim is None else {'dim': dim}
+
+        values, indices = kthvalue(tensor, k, keepdim=keepdim, **kwargs)
+
+        expected = torch.kthvalue(tensor, k, keepdim=keepdim, **kwargs)
+        assert torch.equal(values, expected.values)
+        assert torch.equal(indices, expected.indices)
+
+    @pytest.mark.parametrize("n", [1, 5])
+    @pytest.mark.parametrize("largest", [False, True])
+    def test_chunked_search_matches_torch(self, n, largest):
+        torch.manual_seed(SEED)
+        tensor = torch.randn(3, 1030)
+
+        values, indices = _kth_from_end(tensor, n, dim=1, largest=largest, min_chunk_size=100)
+
+        k = 1030 - n + 1 if largest else n
+        expected = torch.kthvalue(tensor, k, dim=1, keepdim=True)
+        assert torch.equal(values, expected.values)
+        assert torch.equal(indices, expected.indices)
 
 
 class TestMSE:
