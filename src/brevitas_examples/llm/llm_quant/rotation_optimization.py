@@ -9,7 +9,6 @@ from typing import Dict
 from typing import List
 from typing import Optional
 from typing import Type
-import warnings
 
 from accelerate.utils import DistributedType
 from datasets import Dataset
@@ -187,11 +186,6 @@ def apply_fine_tuning(
     # Enable skipping training
     if training_args.max_steps <= 0:
         return
-    if use_default_trainer and trainer_cls is GeneralizedTrainer:
-        warnings.warn(
-            "No custom trainer was provided and no trainable rotation matrices were found: "
-            "fine-tuning all parameters with requires_grad=True using GeneralizedTrainer and "
-            "the default HuggingFace optimizer.")
     # Remove hooks and empty cache before starting training
     remove_hooks(model)
     torch.cuda.empty_cache()
