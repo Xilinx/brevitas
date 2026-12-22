@@ -571,6 +571,7 @@ def test_small_models_rotation_optimization_ppl(caplog, args_layer_count_and_ppl
     args, extra_args, exp_metrics = args_layer_count_and_ppl
     # Drop the unnecesary entries from exp_metrics
     del exp_metrics["exp_layer_types_count"]
+    del exp_metrics["exp_trainer_cls"]
     results, _ = main(args, extra_args)
     # NOTE: PPL expectations remain checked; additional EAR/KLD results are ignored.
     assert_metrics(results, exp_metrics, atol=ATOL_ROT, rtol=RTOL_ROT, strict=False)
@@ -583,8 +584,19 @@ def test_small_models_rotation_optimization_layer_count(caplog, args_layer_count
         pytest.skip("Skipping dynamo + windows/macos")
     caplog.set_level(logging.INFO)
     args, extra_args, exp_metrics = args_layer_count_and_ppl
-    with patch('brevitas_examples.llm.main.fuse_parametrizations', lambda model: model):
+    # Record the trainer used for fine-tuning. Every trainer selected by
+    # apply_fine_tuning inherits GeneralizedTrainer.train.
+    trainers = []
+    train = GeneralizedTrainer.train
+
+    def record_trainer(self, *args, **kwargs):
+        trainers.append(self)
+        return train(self, *args, **kwargs)
+
+    with patch('brevitas_examples.llm.main.fuse_parametrizations', lambda model: model), \
+            patch.object(GeneralizedTrainer, "train", record_trainer):
         _, model = main(args, extra_args)
+    assert [type(trainer).__name__ for trainer in trainers] == [exp_metrics["exp_trainer_cls"]]
     assert_layer_types_count(model, exp_metrics["exp_layer_types_count"])
 
 

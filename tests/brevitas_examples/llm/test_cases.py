@@ -7,6 +7,9 @@ import pytest_cases
 from brevitas import config
 from tests.brevitas_examples.common import process_args_and_metrics
 
+# Custom trainer registered by the example plugin shipped with the tests
+TWO_GROUP_TRAINER_PLUGIN = "tests/brevitas_examples/llm/test_plugin.py:two_group_optimizer_trainer"
+
 
 class LLMRunCases:
 
@@ -816,6 +819,7 @@ class LLMRotationOptimizationCases:
                     "1"],
                 "float_ppl_test": 30795.76953125,
                 "quant_ppl_test": 30937.654296875,
+                "exp_trainer_cls": "RotationTrainer",
                 "exp_layer_types_count": {
                     "<class 'brevitas.nn.equalized_layer.RotatedModule'>": 4,
                     "<class 'torch.nn.utils.parametrize.ParametrizedLinear'>": 1,
@@ -844,6 +848,7 @@ class LLMRotationOptimizationCases:
                     "1"],
                 "float_ppl_test": 30795.76953125,
                 "quant_ppl_test": 30944.9140625,
+                "exp_trainer_cls": "RotationTrainer",
                 "exp_layer_types_count": {
                     "<class 'brevitas.nn.equalized_layer.RotatedModule'>": 0,
                     "<class 'torch.nn.utils.parametrize.ParametrizedLinear'>": 1,
@@ -872,6 +877,7 @@ class LLMRotationOptimizationCases:
                     "1"],
                 "float_ppl_test": 30795.76953125,
                 "quant_ppl_test": 30675.26953125,
+                "exp_trainer_cls": "RotationTrainer",
                 "exp_layer_types_count": {
                     "<class 'brevitas.nn.equalized_layer.RotatedModule'>": 4,
                     "<class 'torch.nn.utils.parametrize.ParametrizedLinear'>": 1,
@@ -901,6 +907,7 @@ class LLMRotationOptimizationCases:
                     "1"],
                 "float_ppl_test": 30795.76953125,
                 "quant_ppl_test": 30860.271484375,
+                "exp_trainer_cls": "RotationTrainer",
                 "exp_layer_types_count": {
                     "<class 'brevitas.nn.equalized_layer.RotatedModule'>": 2,
                     "<class 'torch.nn.utils.parametrize.ParametrizedLinear'>": 1,
@@ -931,6 +938,7 @@ class LLMRotationOptimizationCases:
                     "1"],
                 "float_ppl_test": 30795.76953125,
                 "quant_ppl_test": 30866.455078125,
+                "exp_trainer_cls": "RotationTrainer",
                 "exp_layer_types_count": {
                     "<class 'brevitas.nn.equalized_layer.RotatedModule'>": 2,
                     "<class 'torch.nn.utils.parametrize.ParametrizedLinear'>": 1,
@@ -959,6 +967,7 @@ class LLMRotationOptimizationCases:
                     "1"],
                 "float_ppl_test": 30795.76953125,
                 "quant_ppl_test": 30746.41015625,
+                "exp_trainer_cls": "RotationTrainer",
                 "exp_layer_types_count": {
                     "<class 'brevitas.nn.equalized_layer.RotatedModule'>": 0,
                     "<class 'torch.nn.utils.parametrize.ParametrizedLinear'>": 1,
@@ -991,11 +1000,63 @@ class LLMRotationOptimizationCases:
                     "1"],
                 "float_ppl_test": 30795.76953125,
                 "quant_ppl_test": 30688.232421875,
+                "exp_trainer_cls": "RotationTrainer",
                 "exp_layer_types_count": {
                     "<class 'brevitas.nn.equalized_layer.RotatedModule'>": 0,
                     "<class 'torch.nn.utils.parametrize.ParametrizedLinear'>": 1,
                     "<class 'torch.nn.utils.parametrize.ParametrizedEmbedding'>": 1,
-                    "<class 'torch.nn.utils.parametrize.ParametrizedQuantLinear'>": 14,}},],
+                    "<class 'torch.nn.utils.parametrize.ParametrizedQuantLinear'>": 14,}},
+            # Fine-tuning without rotations: all model weights are trained,
+            # either with the default GeneralizedTrainer or with a custom trainer.
+            {
+                "model": "hf-internal-testing/tiny-random-LlamaForCausalLM",
+                "act_calibration": False,
+                "weight_bit_width": 4,
+                "input_bit_width": None,
+                "fine_tune": True,
+                "nsamples_rot_calibration": 2,
+                "dtype": "float32",
+                "extra_args": [
+                    "--learning_rate",
+                    "1e-3",
+                    "--max_steps",
+                    "2",
+                    "--per_device_train_batch_size",
+                    "1",
+                    "--gradient_accumulation_steps",
+                    "1"],
+                "float_ppl_test": 30795.76953125,
+                "quant_ppl_test": 28791.61328125,
+                "exp_trainer_cls": "GeneralizedTrainer",
+                "exp_layer_types_count": {
+                    "<class 'brevitas.nn.quant_linear.QuantLinear'>": 14,
+                    "<class 'torch.nn.utils.parametrize.ParametrizedLinear'>": 0,
+                    "<class 'torch.nn.utils.parametrize.ParametrizedEmbedding'>": 0,
+                    "<class 'torch.nn.utils.parametrize.ParametrizedQuantLinear'>": 0,}},
+            {
+                "model": "hf-internal-testing/tiny-random-LlamaForCausalLM",
+                "act_calibration": False,
+                "weight_bit_width": 4,
+                "input_bit_width": None,
+                "fine_tune": True,
+                "custom_trainer": TWO_GROUP_TRAINER_PLUGIN,
+                "nsamples_rot_calibration": 2,
+                "dtype": "float32",
+                "extra_args": [
+                    "--max_steps",
+                    "2",
+                    "--per_device_train_batch_size",
+                    "1",
+                    "--gradient_accumulation_steps",
+                    "1"],
+                "float_ppl_test": 30795.76953125,
+                "quant_ppl_test": 23284.02734375,
+                "exp_trainer_cls": "TwoGroupExampleTrainer",
+                "exp_layer_types_count": {
+                    "<class 'brevitas.nn.quant_linear.QuantLinear'>": 14,
+                    "<class 'torch.nn.utils.parametrize.ParametrizedLinear'>": 0,
+                    "<class 'torch.nn.utils.parametrize.ParametrizedEmbedding'>": 0,
+                    "<class 'torch.nn.utils.parametrize.ParametrizedQuantLinear'>": 0,}},],
         ids=[
             "llama_rotation_optimization_ort",
             "llama_rotation_optimization_ort_no_orphan",
@@ -1003,10 +1064,12 @@ class LLMRotationOptimizationCases:
             "llama_rotation_optimization_had_sdpa",
             "llama_rotation_optimization_had_sdpa_blockwise",
             "llama_rotation_optimization_had_no_orphan",
-            "llama_rotation_optimization_had_no_orphan_distillation_loss"],
+            "llama_rotation_optimization_had_no_orphan_distillation_loss",
+            "llama_fine_tune_no_rotation",
+            "llama_fine_tune_no_rotation_custom_trainer"],
     )
     def case_small_models_rotation_optimization(self, run_dict, default_run_args, request):
         yield process_args_and_metrics(
             default_run_args,
             run_dict,
-            extra_keys=LLMPerplexityCases.METRICS + ["exp_layer_types_count"])
+            extra_keys=LLMPerplexityCases.METRICS + ["exp_trainer_cls", "exp_layer_types_count"])

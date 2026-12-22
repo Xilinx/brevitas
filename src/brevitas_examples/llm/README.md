@@ -180,8 +180,8 @@ options:
                         Apply weight equalization. Relevant to ReLU based models (e.g. OPT).
   --rotation {fx,layerwise,fused_no_fx}
                         Apply graph rotation equalization
-  --fine-tune           Enable the training / fine-tuning pipeline. When used with --rotation, rotation matrices are parametrized and optimized. When used without --rotation, a custom trainer plugin can
-                        fine-tune all model weights (default: False).
+  --fine-tune           Enable the training / fine-tuning pipeline. When used with --rotation, rotation matrices are parametrized and optimized. When used without --rotation, all trainable model weights
+                        are fine-tuned with the built-in GeneralizedTrainer and the default HuggingFace optimizer, unless --custom-trainer selects a plugin (default: False).
   --optimize-rotations  Deprecated: use --fine-tune instead. Implies --fine-tune (default: False).
   --custom-trainer CUSTOM_TRAINER
                         Path to a custom training plugin, in the format "path/to/plugin.py:config_name". The plugin .py file should register a custom Trainer class into the TRAINER_REGISTRY. The Trainer
