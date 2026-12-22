@@ -347,7 +347,8 @@ def quantize_llm(args, extra_args=None):
         remove_hooks(model)
         print(
             f"Float perplexity ({args.dataset}): "
-            f"train={float_metrics_train.ppl:.3f}, test={float_metrics_test.ppl:.3f}")
+            f"train={float_metrics_train.ppl:.3f} ± {float_metrics_train.ppl_std:.3f}, "
+            f"test={float_metrics_test.ppl:.3f} ± {float_metrics_test.ppl_std:.3f}")
 
     rmsnorm_classes = ()
     if require_fx:
@@ -767,16 +768,19 @@ def quantize_llm(args, extra_args=None):
                     seed=args.seed)
             print(
                 f"Quantized perplexity ({args.dataset}): "
-                f"train={quant_metrics_train.ppl:.3f}, test={quant_metrics_test.ppl:.3f}")
+                f"train={quant_metrics_train.ppl:.3f} ± {quant_metrics_train.ppl_std:.3f}, "
+                f"test={quant_metrics_test.ppl:.3f} ± {quant_metrics_test.ppl_std:.3f}")
             # NOTE: EAR and KLD are by default normalized by reference top-K probability mass.
             print(
                 f"Quantized expected acceptance rate @ top-{args.eval_top_k} "
-                f"({args.dataset}): train={quant_metrics_train.ear:.6f}, "
-                f"test={quant_metrics_test.ear:.6f}")
+                f"({args.dataset}): "
+                f"train={quant_metrics_train.ear:.6f} ± {quant_metrics_train.ear_std:.6f}, "
+                f"test={quant_metrics_test.ear:.6f} ± {quant_metrics_test.ear_std:.6f}")
             print(
                 f"Quantized KL divergence @ top-{args.eval_top_k} "
-                f"({args.dataset}): train={quant_metrics_train.kld:.6f}, "
-                f"test={quant_metrics_test.kld:.6f}")
+                f"({args.dataset}): "
+                f"train={quant_metrics_train.kld:.6f} ± {quant_metrics_train.kld_std:.6f}, "
+                f"test={quant_metrics_test.kld:.6f} ± {quant_metrics_test.kld_std:.6f}")
         few_shot_eval_results = dict()
         if args.few_shot_eval == 'lm_eval':
             from lm_eval import evaluator
@@ -829,13 +833,21 @@ def quantize_llm(args, extra_args=None):
 
     eval_results = {
         "float_ppl_train": float_metrics_train.ppl,
+        "float_ppl_std_train": float_metrics_train.ppl_std,
         "quant_ppl_train": quant_metrics_train.ppl,
+        "quant_ppl_std_train": quant_metrics_train.ppl_std,
         "quant_ear_train": quant_metrics_train.ear,
+        "quant_ear_std_train": quant_metrics_train.ear_std,
         "quant_kld_train": quant_metrics_train.kld,
+        "quant_kld_std_train": quant_metrics_train.kld_std,
         "float_ppl_test": float_metrics_test.ppl,
+        "float_ppl_std_test": float_metrics_test.ppl_std,
         "quant_ppl_test": quant_metrics_test.ppl,
+        "quant_ppl_std_test": quant_metrics_test.ppl_std,
         "quant_ear_test": quant_metrics_test.ear,
-        "quant_kld_test": quant_metrics_test.kld}
+        "quant_ear_std_test": quant_metrics_test.ear_std,
+        "quant_kld_test": quant_metrics_test.kld,
+        "quant_kld_std_test": quant_metrics_test.kld_std}
     return {**eval_results, **few_shot_eval_results}, model
 
 

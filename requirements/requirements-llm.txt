@@ -9,6 +9,7 @@ onnxruntime
 optimum
 pandas
 pydantic
+scipy>=1.7
 tqdm
 # transformers 5.19.0 calls torch.accelerator.current_accelerator() at import time
 # (via is_torch_flex_attn_available), which raises on CPU-only torch 2.6.0.

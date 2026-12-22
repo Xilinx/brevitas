@@ -18,58 +18,71 @@ from brevitas_examples.llm.llm_args import create_args_parser as create_llm_args
 from brevitas_examples.llm.llm_args import validate as validate_llm_args
 
 
+def _parse_metric_line(
+    job_log: str, label_pattern: str
+) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
+    match = re.search(
+        rf"{label_pattern} \((.*?)\): "
+        rf"train[:=]\s*(-?\d+\.\d+)(?:\s*±\s*(\d+\.\d+))?, "
+        rf"test[:=]\s*(-?\d+\.\d+)(?:\s*±\s*(\d+\.\d+))?",
+        job_log)
+    if match is None:
+        return None, None, None, None
+    train_standard_error = float(match.group(3)) if match.group(3) is not None else None
+    test_standard_error = float(match.group(5)) if match.group(5) is not None else None
+    return float(match.group(2)), train_standard_error, float(match.group(4)), test_standard_error
+
+
 class LLMEntryPointUtils(EntryPointUtils):
 
     argument_parser: ArgumentParser = create_llm_args_parser()
     eval_metrics: List[str] = [
         "float_ppl_train",
+        "float_ppl_std_train",
         "quant_ppl_train",
+        "quant_ppl_std_train",
         "quant_ear_train",
+        "quant_ear_std_train",
         "quant_kld_train",
+        "quant_kld_std_train",
         "float_ppl_test",
+        "float_ppl_std_test",
         "quant_ppl_test",
+        "quant_ppl_std_test",
         "quant_ear_test",
-        "quant_kld_test"]
+        "quant_ear_std_test",
+        "quant_kld_test",
+        "quant_kld_std_test"]
 
     @staticmethod
     def parse_log(job_log: str) -> Dict[str, Any]:
-        # Find train and test values in each metric line.
-        float_ppl_line = re.search(
-            r"Float perplexity \((.*?)\): train[:=]\s*(\d+\.\d+), test[:=]\s*(\d+\.\d+)", job_log)
-        float_ppl_train = float(float_ppl_line.group(2)) if float_ppl_line is not None else None
-        float_ppl_test = float(float_ppl_line.group(3)) if float_ppl_line is not None else None
-        quant_ppl_line = re.search(
-            r"Quantized perplexity \((.*?)\): train[:=]\s*(\d+\.\d+), test[:=]\s*(\d+\.\d+)",
-            job_log)
-        quant_ppl_train = float(quant_ppl_line.group(2)) if quant_ppl_line is not None else None
-        quant_ppl_test = float(quant_ppl_line.group(3)) if quant_ppl_line is not None else None
-        quant_ear_line = re.search(
-            r"Quantized expected acceptance rate @ top-\d+ \((.*?)\): "
-            r"train[:=]\s*(\d+\.\d+), test[:=]\s*(\d+\.\d+)",
-            job_log)
-        quant_ear_train = float(quant_ear_line.group(2)) if quant_ear_line is not None else None
-        quant_ear_test = float(quant_ear_line.group(3)) if quant_ear_line is not None else None
-        quant_kld_line = re.search(
-            r"Quantized KL divergence @ top-\d+ \((.*?)\): "
-            r"train[:=]\s*(-?\d+\.\d+), test[:=]\s*(-?\d+\.\d+)",
-            job_log)
-        quant_kld_train = float(quant_kld_line.group(2)) if quant_kld_line is not None else None
-        quant_kld_test = float(quant_kld_line.group(3)) if quant_kld_line is not None else None
+        float_ppl = _parse_metric_line(job_log, r"Float perplexity")
+        quant_ppl = _parse_metric_line(job_log, r"Quantized perplexity")
+        quant_ear = _parse_metric_line(job_log, r"Quantized expected acceptance rate @ top-\d+")
+        quant_kld = _parse_metric_line(job_log, r"Quantized KL divergence @ top-\d+")
         # Search for dictionary in log
         few_shot_eval_line = re.findall(r"({.*?})", job_log)
         # Retrieve last dictionary, in case other dictionaries were printed to the log
         few_shot_eval = eval(few_shot_eval_line[-1]) if len(few_shot_eval_line) > 0 else {}
         # Return the results from the log as a dictionary
         job_log_results = {
-            "float_ppl_train": float_ppl_train,
-            "quant_ppl_train": quant_ppl_train,
-            "quant_ear_train": quant_ear_train,
-            "quant_kld_train": quant_kld_train,
-            "float_ppl_test": float_ppl_test,
-            "quant_ppl_test": quant_ppl_test,
-            "quant_ear_test": quant_ear_test,
-            "quant_kld_test": quant_kld_test,
-            **few_shot_eval,}
+            "float_ppl_train": float_ppl[0],
+            "float_ppl_std_train": float_ppl[1],
+            "quant_ppl_train": quant_ppl[0],
+            "quant_ppl_std_train": quant_ppl[1],
+            "quant_ear_train": quant_ear[0],
+            "quant_ear_std_train": quant_ear[1],
+            "quant_kld_train": quant_kld[0],
+            "quant_kld_std_train": quant_kld[1],
+            "float_ppl_test": float_ppl[2],
+            "float_ppl_std_test": float_ppl[3],
+            "quant_ppl_test": quant_ppl[2],
+            "quant_ppl_std_test": quant_ppl[3],
+            "quant_ear_test": quant_ear[2],
+            "quant_ear_std_test": quant_ear[3],
+            "quant_kld_test": quant_kld[2],
+            "quant_kld_std_test": quant_kld[3],
+            **few_shot_eval}
         return job_log_results
 
     @staticmethod
