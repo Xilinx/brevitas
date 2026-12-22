@@ -4,6 +4,7 @@
 from abc import ABC
 from abc import abstractmethod
 from io import BytesIO
+from typing import Optional
 from typing import Tuple
 from typing import Union
 import warnings
@@ -36,19 +37,46 @@ class _JitTraceExportWrapper(nn.Module):
 
 
 class ExportContext:
+    """Marks an export as ongoing.
 
-    def __init__(self, manager_cls):
+    Given the module being exported, it also puts the module in eval mode on entry and, on exit,
+    restores its caching modes, export mode and training mode, also when the export raises.
+    """
+
+    def __init__(self, manager_cls, module: Optional[Module] = None):
+        self.manager_cls = manager_cls
         self.target_name = manager_cls.target_name
         self.cache = manager_cls._fn_cache
+        self.module = module
+        self.training_state = None
+        self.export_mode_enabled = False
 
     def __enter__(self):
         assert config._ONGOING_EXPORT is None
         config._ONGOING_EXPORT = self.target_name
         assert not self.cache
+        if self.module is not None:
+            self.training_state = self.module.training
+            self.module.eval()
+        return self
+
+    def enable_export_mode(self):
+        """Enable export mode on the module; exiting the context disables it again."""
+        self.manager_cls.set_export_mode(self.module, enabled=True)
+        self.export_mode_enabled = True
 
     def __exit__(self, exc_type, exc_value, exc_traceback):
-        assert config._ONGOING_EXPORT is not None
-        config._ONGOING_EXPORT = None
+        try:
+            if self.module is not None:
+                self.module.apply(_restore_quant_metadata_caching_mode)
+                self.module.apply(_restore_bias_caching_mode)
+                self.module.apply(_restore_act_caching_mode)
+                if self.export_mode_enabled:
+                    self.manager_cls.set_export_mode(self.module, enabled=False)
+                self.module.train(self.training_state)
+        finally:
+            assert config._ONGOING_EXPORT is not None
+            config._ONGOING_EXPORT = None
         assert not self.cache
 
 
