@@ -127,7 +127,7 @@ class Trainer(object):
 
         # Resume checkpoint, if any
         if args.resume:
-            model = self.load_checkpoint(model, args.resume, args.strict)
+            model, package = self.load_checkpoint(model, args.resume, args.strict)
 
         if args.state_dict_to_pth:
             state_dict = model.state_dict()
@@ -174,7 +174,8 @@ class Trainer(object):
             if 'optim_dict' in package.keys():
                 self.optimizer.load_state_dict(package['optim_dict'])
             if 'epoch' in package.keys():
-                self.starting_epoch = package['epoch']
+                # The checkpoint is saved after its epoch is done
+                self.starting_epoch = package['epoch'] + 1
             if 'best_val_acc' in package.keys():
                 self.best_val_acc = package['best_val_acc']
 
@@ -229,7 +230,7 @@ class Trainer(object):
         model_state_dict = maybe_remove_prefix(package['state_dict'])
         model.load_state_dict(model_state_dict, strict=strict)
         model.to(device="cpu")
-        return model
+        return model, package
 
     def checkpoint_best(self, epoch, name):
         best_path = os.path.join(self.checkpoints_dir_path, name)
@@ -327,7 +328,7 @@ class Trainer(object):
         if not self.args.dry_run:
             best_path = os.path.join(self.checkpoints_dir_path, "best.tar")
             if self.args.export_qonnx or self.args.export_qonnx:
-                self.model = self.load_checkpoint(self.model, best_path, strict=True)
+                self.model, _ = self.load_checkpoint(self.model, best_path, strict=True)
             if self.args.export_qonnx:
                 self.export_qonnx()
             if self.args.export_qcdq_onnx:
