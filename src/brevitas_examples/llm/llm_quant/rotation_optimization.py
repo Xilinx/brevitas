@@ -176,7 +176,6 @@ def apply_fine_tuning(
         dataclass (see :func:`parse_rotation_optimization_args`).
     """
 
-    use_default_trainer = trainer_cls is None
     trainer_cls = _resolve_trainer_cls(model, trainer_cls)
 
     training_args = parse_rotation_optimization_args(extra_args=extra_args, trainer_cls=trainer_cls)
