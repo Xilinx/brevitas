@@ -131,7 +131,7 @@ def compute_float_evaluation_metrics(
 
     assert top_k > 0, "top_k must be positive."
 
-    ppl = Perplexity(dtype=dtype)
+    ppl = Perplexity(dtype=dtype, seed=seed)
     chunks = []
     for logits, labels in _get_shifted_logits_and_labels(
             model, data, context_length, tokenizer, seed=seed, dtype=dtype):
@@ -145,7 +145,8 @@ def compute_float_evaluation_metrics(
                 token_ids=top_ids.to(device="cpu", dtype=torch.int32),
                 probabilities=top_probabilities.to(device="cpu", dtype=torch.float32)))
 
-    return EvaluationResults(ppl=ppl.finalize(), ppl_std=ppl.finalize_std(), probabilities=chunks)
+    ppl_value, ppl_standard_error = ppl.finalize()
+    return EvaluationResults(ppl=ppl_value, ppl_std=ppl_standard_error, probabilities=chunks)
 
 
 @torch.no_grad()
@@ -165,9 +166,9 @@ def compute_quantized_evaluation_metrics(
     an EAR of 1.0. Set normalize to False to use unnormalized EAR and KLD.
     """
 
-    ppl = Perplexity(dtype=dtype)
-    ear = EAR(normalize=normalize, dtype=dtype)
-    kld = KLD(normalize=normalize, dtype=dtype)
+    ppl = Perplexity(dtype=dtype, seed=seed)
+    ear = EAR(normalize=normalize, dtype=dtype, seed=seed)
+    kld = KLD(normalize=normalize, dtype=dtype, seed=seed)
     assert len(data) == len(reference_probabilities), \
         "Evaluation data and reference probabilities must have the same length."
     logits_and_labels = _get_shifted_logits_and_labels(
@@ -183,10 +184,13 @@ def compute_quantized_evaluation_metrics(
         ear.update(quantized_q, reference_p)
         kld.update(quantized_q, reference_p)
 
+    ppl_value, ppl_standard_error = ppl.finalize()
+    ear_value, ear_standard_error = ear.finalize()
+    kld_value, kld_standard_error = kld.finalize()
     return EvaluationResults(
-        ppl=ppl.finalize(),
-        ppl_std=ppl.finalize_std(),
-        ear=ear.finalize(),
-        ear_std=ear.finalize_std(),
-        kld=kld.finalize(),
-        kld_std=kld.finalize_std())
+        ppl=ppl_value,
+        ppl_std=ppl_standard_error,
+        ear=ear_value,
+        ear_std=ear_standard_error,
+        kld=kld_value,
+        kld_std=kld_standard_error)

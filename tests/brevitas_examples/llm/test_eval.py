@@ -1,10 +1,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 
-import math
-from typing import Optional
-
+import numpy as np
 import pytest
+from scipy.stats import bootstrap
 import torch
 from torch import nn
 
@@ -12,20 +11,17 @@ from brevitas_examples.llm.llm_quant.eval import compute_float_evaluation_metric
 from brevitas_examples.llm.llm_quant.eval import compute_quantized_evaluation_metrics
 
 
-def standard_error(values: torch.Tensor) -> Optional[float]:
-    """Reference implementation of the per-token standard error estimator.
-
-    Moments are accumulated in double, matching ``MetricBase``.
-    """
-    values = values.to(dtype=torch.float64).flatten()
-    count = values.numel()
-    if count < 2:
-        return None
-    mean = (values.sum() / count).item()
-    variance = (values.square().sum() / count).item() - mean ** 2
-    if variance <= 0:
-        return None
-    return math.sqrt(variance / (count - 1))
+def bootstrap_standard_error(values: torch.Tensor, statistic) -> float:
+    values = values.detach().cpu().flatten().numpy()
+    return bootstrap(
+        data=(values,),
+        statistic=statistic,
+        n_resamples=1000,
+        batch=min(128, values.size),
+        vectorized=True,
+        confidence_level=0.95,
+        method="BCa",
+        random_state=0).standard_error
 
 
 class FixedLogitsModel(nn.Module):
@@ -154,11 +150,7 @@ class PositionLogitsModel(nn.Module):
 
 
 class TestStandardError:
-    """The standard errors are derived from per-token moments accumulated in double.
-
-    Moments are accumulated per token, so a single chunk holding more than one
-    token is already enough to define a standard error.
-    """
+    """The standard errors use one bootstrap observation per predicted token."""
 
     reference_logits = [[2.0, 1.0, 0.0], [0.5, 2.5, 1.0], [1.0, 0.0, 3.0], [2.0, 2.0, 0.5]]
     quantized_logits = [[1.5, 0.5, 1.0], [0.0, 2.0, 1.5], [1.5, 0.5, 2.5], [1.0, 2.5, 0.0]]
@@ -186,9 +178,9 @@ class TestStandardError:
             top_k=3)
 
         nlls = self._expected_nlls(self.reference_logits)
-        expected_ppl = math.exp(nlls.to(dtype=torch.float64).mean().item())
-        # The delta method reports ppl +/- sigma * ppl.
-        expected_std = expected_ppl * standard_error(nlls)
+        expected_ppl = torch.exp(nlls.mean()).item()
+        expected_std = bootstrap_standard_error(
+            nlls, lambda values, axis: np.exp(np.mean(values, axis=axis)))
 
         assert metrics.ppl == pytest.approx(expected_ppl)
         assert metrics.ppl_std == pytest.approx(expected_std)
@@ -205,17 +197,17 @@ class TestStandardError:
             tokenizer=None,
             top_k=3)
 
-        nlls = self._expected_nlls(self.reference_logits).to(dtype=torch.float64)
+        nlls = self._expected_nlls(self.reference_logits)
         chunk_means = torch.stack([nlls.mean(), nlls.mean()])
-        assert metrics.ppl == pytest.approx(math.exp(chunk_means.mean().item()))
+        assert metrics.ppl == pytest.approx(torch.exp(chunk_means.mean()).item())
         # Four tokens across two chunks, rather than two chunk means.
-        expected_std = metrics.ppl * standard_error(torch.cat([nlls, nlls]))
+        expected_std = bootstrap_standard_error(
+            torch.cat([nlls, nlls]), lambda values, axis: np.exp(np.mean(values, axis=axis)))
         assert metrics.ppl_std == pytest.approx(expected_std)
 
-    def test_ear_and_kld_standard_error(self):
+    def test_ear_and_kld_standard_error(self, top_k):
         reference_model = PositionLogitsModel(self.reference_logits)
         quantized_model = PositionLogitsModel(self.quantized_logits)
-        top_k = 3
 
         reference_metrics = compute_float_evaluation_metrics(
             model=reference_model,
@@ -244,9 +236,11 @@ class TestStandardError:
         per_token_kld = (reference_p * (reference_p.log() - quantized_q.log())).sum(dim=-1)
 
         assert quantized_metrics.ear == pytest.approx(per_token_ear.mean().item())
-        assert quantized_metrics.ear_std == pytest.approx(standard_error(per_token_ear))
+        assert quantized_metrics.ear_std == pytest.approx(
+            bootstrap_standard_error(per_token_ear, np.mean))
         assert quantized_metrics.kld == pytest.approx(per_token_kld.mean().item())
-        assert quantized_metrics.kld_std == pytest.approx(standard_error(per_token_kld))
+        assert quantized_metrics.kld_std == pytest.approx(
+            bootstrap_standard_error(per_token_kld, np.mean))
 
     def test_standard_error_is_none_for_a_single_token(self):
         model = PositionLogitsModel(self.reference_logits)
@@ -262,9 +256,8 @@ class TestStandardError:
         assert metrics.ppl is not None
         assert metrics.ppl_std is None
 
-    def test_standard_error_is_none_for_zero_variance(self):
-        # Position-independent logits give every token the same EAR and KLD, so
-        # their variance is zero and no standard error is defined.
+    def test_standard_error_is_zero_for_constant_values(self):
+        # Position-independent logits give every token the same EAR and KLD.
         reference_model = FixedLogitsModel([2.0, 1.0, 0.0])
         quantized_model = FixedLogitsModel([1.5, 0.5, 1.0])
         reference_metrics = compute_float_evaluation_metrics(
@@ -280,7 +273,7 @@ class TestStandardError:
             tokenizer=None,
             reference_probabilities=reference_metrics.probabilities)
 
-        assert quantized_metrics.ear_std is None
-        assert quantized_metrics.kld_std is None
+        assert quantized_metrics.ear_std == 0.0
+        assert quantized_metrics.kld_std == 0.0
         # The two scored tokens have different targets, so the NLLs do differ.
         assert quantized_metrics.ppl_std is not None
