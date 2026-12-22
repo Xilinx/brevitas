@@ -18,12 +18,6 @@ from brevitas_examples.common.benchmark.utils import RandomSearchUtils
 from brevitas_examples.llm.benchmark.llm_benchmark import LLMEntryPointUtils
 from brevitas_examples.llm.benchmark.llm_benchmark import LLMGridBenchmark
 from brevitas_examples.llm.benchmark.llm_rand_benchmark import LLMRandomBenchmark
-from brevitas_examples.llm.metric_report import FLOAT_PPL
-from brevitas_examples.llm.metric_report import LogMetric
-from brevitas_examples.llm.metric_report import QUANT_EAR
-from brevitas_examples.llm.metric_report import QUANT_KLD
-from brevitas_examples.llm.metric_report import QUANT_PPL
-from brevitas_examples.llm.metric_report import result_keys
 from tests.brevitas_examples.common import MockProcess
 from tests.marker import skip_on_macos_nox
 
@@ -114,14 +108,14 @@ class TestLLMEntryPointUtils:
         log = (
             "Loading model...\n"
             "Float perplexity (wikitext2): "
-            "train=12.500 +/- 0.123, test=25.123 +/- 0.456\n"
+            "train=12.500 ± 0.123, test=25.123 ± 0.456\n"
             "Running quantization...\n"
             "Quantized perplexity (wikitext2): "
-            "train=14.500 +/- 0.789, test=30.456 +/- 1.234\n"
+            "train=14.500 ± 0.789, test=30.456 ± 1.234\n"
             "Quantized expected acceptance rate @ top-10 (wikitext2): "
-            "train=0.950000 +/- 0.002000, test=0.987654 +/- 0.001234\n"
+            "train=0.950000 ± 0.002000, test=0.987654 ± 0.001234\n"
             "Quantized KL divergence @ top-10 (wikitext2): "
-            "train=0.050000 +/- 0.000789, test=-0.012345 +/- 0.000456\n")
+            "train=0.050000 ± 0.000789, test=-0.012345 ± 0.000456\n")
         result = LLMEntryPointUtils.parse_log(log)
         assert result["float_ppl_std_train"] == pytest.approx(0.123)
         assert result["float_ppl_std_test"] == pytest.approx(0.456)
@@ -134,8 +128,8 @@ class TestLLMEntryPointUtils:
 
     def test_parse_log_mixed_standard_error(self):
         log = (
-            "Float perplexity (wikitext2): train=12.5 +/- 0.25, test=25.0\n"
-            "Quantized perplexity (wikitext2): train=14.0, test=30.0 +/- 0.75\n")
+            "Float perplexity (wikitext2): train=12.5 ± 0.25, test=25.0\n"
+            "Quantized perplexity (wikitext2): train=14.0, test=30.0 ± 0.75\n")
         result = LLMEntryPointUtils.parse_log(log)
         assert result["float_ppl_std_train"] == pytest.approx(0.25)
         assert result["float_ppl_std_test"] is None
@@ -165,8 +159,8 @@ class TestLLMEntryPointUtils:
 
     def test_parse_log_standard_error_with_few_shot_dict(self):
         log = (
-            "Float perplexity (wikitext2): train=12.0 +/- 0.25, test=25.0 +/- 0.5\n"
-            "Quantized perplexity (wikitext2): train=14.0 +/- 0.5, test=30.0 +/- 0.75\n"
+            "Float perplexity (wikitext2): train=12.0 ± 0.25, test=25.0 ± 0.5\n"
+            "Quantized perplexity (wikitext2): train=14.0 ± 0.5, test=30.0 ± 0.75\n"
             "Few-shot results: {'task_a': 0.85, 'task_b': 0.72}\n")
         result = LLMEntryPointUtils.parse_log(log)
         assert result["float_ppl_std_train"] == pytest.approx(0.25)
@@ -176,7 +170,7 @@ class TestLLMEntryPointUtils:
         assert result["task_a"] == pytest.approx(0.85)
         assert result["task_b"] == pytest.approx(0.72)
 
-    def test_eval_metrics_derived_from_log_metrics(self):
+    def test_eval_metrics(self):
         # Pin the benchmark result column order.
         assert LLMEntryPointUtils.eval_metrics == [
             "float_ppl_train",
@@ -196,45 +190,6 @@ class TestLLMEntryPointUtils:
             "quant_kld_test",
             "quant_kld_std_test"]
         assert list(LLMEntryPointUtils.parse_log("")) == LLMEntryPointUtils.eval_metrics
-
-    def test_parse_log_round_trips_reported_metrics(self):
-        measured = {
-            FLOAT_PPL: (12.5, 0.123, 25.123, 0.456),
-            QUANT_PPL: (14.5, 0.789, 30.456, 1.234),
-            QUANT_EAR: (0.95, 0.002, 0.987654, 0.001234),
-            QUANT_KLD: (0.05, 0.000789, -0.012345, 0.000456),}
-        log = "\n".join(
-            metric.report("wikitext2", *values, top_k=10) for metric, values in measured.items())
-
-        result = LLMEntryPointUtils.parse_log(log)
-
-        for metric, values in measured.items():
-            for split, value, standard_error in (
-                    ("train", values[0], values[1]), ("test", values[2], values[3])):
-                assert result[metric.result_name(split)] == pytest.approx(
-                    value, abs=10 ** -metric.precision)
-                assert result[metric.std_result_name(split)] == pytest.approx(
-                    standard_error, abs=10 ** -metric.precision)
-
-    def test_subclass_can_extend_log_metrics(self):
-
-        class ExtendedEntryPointUtils(LLMEntryPointUtils):
-            log_metrics = LLMEntryPointUtils.log_metrics + (
-                LogMetric("quant_extra", "Quantized extra metric"),)
-            eval_metrics = result_keys(log_metrics)
-
-        assert ExtendedEntryPointUtils.eval_metrics[-2:] == [
-            "quant_extra_test", "quant_extra_std_test"]
-        result = ExtendedEntryPointUtils.parse_log(
-            "Float perplexity (wikitext2): train=12.0, test=25.0\n"
-            "Quantized extra metric (wikitext2): "
-            "train=1.25 +/- 0.125, test=1.5 +/- 0.25\n")
-        assert result["float_ppl_train"] == pytest.approx(12.0)
-        assert result["quant_extra_train"] == pytest.approx(1.25)
-        assert result["quant_extra_std_train"] == pytest.approx(0.125)
-        assert result["quant_extra_test"] == pytest.approx(1.5)
-        assert result["quant_extra_std_test"] == pytest.approx(0.25)
-        assert "quant_extra_train" not in LLMEntryPointUtils.eval_metrics
 
     def test_validate_valid_default_args(self):
         """Default args from the parser should be valid."""
