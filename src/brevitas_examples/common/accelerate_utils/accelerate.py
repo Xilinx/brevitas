@@ -1,6 +1,7 @@
 # Copyright (C) 2023, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 
+import inspect
 import logging
 from typing import Dict
 from typing import Mapping
@@ -37,6 +38,17 @@ def align_input(model, device_map):
     hook = AlignDevicesHook(
         execution_device=main_device, io_same_device=True, skip_keys=None, tied_params_map=None)
     add_hook_to_module(model, hook)
+    # As dispatch_model does when several devices are used, the blocks of the model (e.g., the decoder
+    # layers) are hooked too, so that code calling a block directly (e.g., block-wise GPxQ) gets its
+    # inputs on the execution device
+    block_classes = set(getattr(model, "_no_split_modules", None) or [])
+    skip_keys = getattr(model, "_skip_keys_device_placement", None)
+    for module in model.modules():
+        if module is not model and type(module).__name__ in block_classes:
+            add_hook_to_module(
+                module,
+                AlignDevicesHook(
+                    execution_device=main_device, skip_keys=skip_keys, tied_params_map=None))
     return model
 
 
@@ -324,6 +336,16 @@ def remove_hooks(model: torch.nn.Module) -> torch.nn.Module:
             if hasattr(module, "offload_params"):
                 del module.offload_params
     remove_hook_from_module(model, recurse=True)
+    # accelerate restores the original forward as an instance attribute: drop it when it is just the
+    # class forward, so that the module (e.g., when traced by dynamo) is the same as before the hooks.
+    for module in model.modules():
+        forward = module.__dict__.get("forward", None)
+        instance_func = getattr(forward, "__func__", None)
+        # We use getattr_static instead of getattr otherwise we would get an error
+        # with JIT enabled
+        class_func = inspect.getattr_static(type(module), "forward", None)
+        if instance_func is not None and instance_func is class_func:
+            del module.forward
     model.cpu()
     if hasattr(model, "graph"):
         for node in model.graph.nodes:
