@@ -14,9 +14,13 @@ except:
 import warnings
 
 from brevitas.graph.gpfq import GPFQ
+from brevitas.graph.gpfq import gpfq_mode
 from brevitas.graph.gpxq import GPxQ
+from brevitas.graph.gpxq import is_supported_gpxq_op
+from brevitas.graph.gpxq import is_weight_quant_enabled
 from brevitas.graph.gpxq import SUPPORTED_CONV_OP
 from brevitas.graph.utils import is_conv_transposed
+from brevitas.graph.utils import is_quant_module
 from brevitas.graph.utils import power_iteration
 from brevitas.utils.torch_utils import StopFwdException
 
@@ -29,6 +33,11 @@ class Qronos(GPFQ):
     Theoretical Analysis of OPTQ and Qronos` (https://arxiv.org/abs/2508.04853).
     """
 
+    @staticmethod
+    def is_projection_target(layer):
+        """Return whether a supported layer should skip Qronos weight rounding."""
+        return is_supported_gpxq_op(layer) and not is_weight_quant_enabled(layer)
+
     def __init__(
             self,
             layer,
@@ -40,6 +49,12 @@ class Qronos(GPFQ):
             alpha: float = 1e-6,
             device: str = 'cpu',
             dtype: torch.dtype = torch.float32) -> None:
+        # Weight quantizers can be disabled temporarily during reference replay.
+        self.projection_only = self.is_projection_target(layer)
+        if self.projection_only:
+            if is_quant_module(layer) and hasattr(layer, 'weight_orig'):
+                raise ValueError(f'Float Qronos target {name!r} uses a separate original weight.')
+            create_weight_orig = False
         super().__init__(
             layer, name, act_order, len_parallel_layers, create_weight_orig, device, dtype)
 
@@ -59,26 +74,21 @@ class Qronos(GPFQ):
         inp_processed = inp_processed.to(self.dtype)
         batch_size = inp_processed.shape[-1]
 
-        is_quant_enabled = module.weight_quant.is_quant_enabled
-
-        # The orchestration layer collects the quant input before the float input.
-
-        # if quant is not enabled, then it is the float input; if it is a float input
-        # then a quant input has already happened and we can update G
-        if not is_quant_enabled:
-            # Computing the normalized G matrix
+        # The runner always collects the quantized input before its float pair.
+        # Without a weight quantizer, the pending input identifies the second pass.
+        quant_pass = (
+            self.quant_input is None if self.projection_only else is_weight_quant_enabled(module))
+        if not quant_pass:
             self.G *= (self.nsamples - batch_size) / self.nsamples
-            inp_processed = inp_processed / math.sqrt(
-                self.nsamples)  # NOTE: quant_input is normalized before, in the H update
+            inp_processed = inp_processed / math.sqrt(self.nsamples)
             if self.use_intermediate_buffer:
                 self.B.copy_(inp_processed.bmm(self.quant_input.transpose(2, 1)))
                 self.G += self.B
             else:
                 self.G += inp_processed.bmm(self.quant_input.transpose(2, 1))
-            self.quant_input = None  # NOTE: set back to None now that we've used it
+            self.quant_input = None
         else:
-            # Computing the normalized H matrix
-            self.nsamples += batch_size  # NOTE: only increment with quant inputs
+            self.nsamples += batch_size
             self.H *= (self.nsamples - batch_size) / self.nsamples
             inp_processed = inp_processed / math.sqrt(self.nsamples)
             if self.use_intermediate_buffer:
@@ -86,7 +96,6 @@ class Qronos(GPFQ):
                 self.H += self.B
             else:
                 self.H += inp_processed.bmm(inp_processed.transpose(2, 1))
-            # store the quantized input for computing the H matrix
             assert self.quant_input is None
             self.quant_input = inp_processed
 
@@ -100,15 +109,18 @@ class Qronos(GPFQ):
 
     @GPxQ.materialize_layer_params
     def single_layer_update(self, beta: int = 1e4):
-        assert not self.layer.weight_quant.requires_quant_input, \
-            "Error: Qronos does not support weight quantizers that require metadata from input quantizers."
-        assert hasattr(self.layer, 'weight_orig'), \
-            "Error: Qronos requires the original weights to be stored, see `create_weight_orig`."
+        if not self.projection_only:
+            assert not self.layer.weight_quant.requires_quant_input, \
+                "Error: Qronos does not support weight quantizers that require metadata from input quantizers."
+            assert hasattr(self.layer, 'weight_orig'), \
+                "Error: Qronos requires the original weights to be stored, see `create_weight_orig`."
         if self.use_intermediate_buffer:
             del self.B  # free memory
 
-        weight: Tensor = self.layer.weight.data
-        weight_orig: Tensor = self.layer.weight_orig.data
+        layer_weight: Tensor = self.layer.weight.data
+        weight = layer_weight
+        # The current target has not been updated yet in projection-only mode.
+        weight_orig: Tensor = weight if self.projection_only else self.layer.weight_orig.data
         dev = weight.device
         weight_orig = weight_orig.to(dev)
 
@@ -122,9 +134,10 @@ class Qronos(GPFQ):
                 weight = weight.transpose(1, 0)  # This performs a view
                 weight_orig = weight_orig.transpose(1, 0)
             weight = weight.flatten(1)
-            weight_orig = weight_orig.flatten(1)
+            if not self.projection_only:
+                weight_orig = weight_orig.flatten(1)
         weight = weight.view(self.groups, -1, weight.shape[-1])  # [Groups, OC/Groups, IC]
-        weight_orig = weight_orig.view(
+        weight_orig = weight if self.projection_only else weight_orig.view(
             self.groups, -1, weight_orig.shape[-1])  # [Groups, OC/Groups, IC]
 
         assert not torch.isnan(self.H).any(), f"Error in {self.name}"
@@ -160,6 +173,13 @@ class Qronos(GPFQ):
             weight[group_index].copy_((
                 weight_orig[group_index].to(self.dtype).matmul(self.G[group_index]).matmul(
                     self.iH[group_index])).to(dtype))
+
+        if self.projection_only:
+            # Flattening a channels-last kernel can materialize a contiguous copy.
+            if weight.data_ptr() != layer_weight.data_ptr():
+                layer_weight.copy_(weight.view_as(layer_weight))
+            self._on_layer_finished()
+            return
 
         # List the permutations for the inverse Hessian and weight matrix.
         # Keep one permutation for each convolution group.
@@ -230,3 +250,13 @@ class Qronos(GPFQ):
         del self.iH  # memory management
 
         self._on_layer_finished()
+
+
+class qronos_mode(gpfq_mode):
+    """Apply Qronos to supported layers with or without weight quantization."""
+
+    def __init__(self, model, *, algorithm_impl=Qronos, **kwargs):
+        super().__init__(model, algorithm_impl=algorithm_impl, **kwargs)
+
+    def _is_module_supported(self, module):
+        return Qronos.is_projection_target(module) or super()._is_module_supported(module)

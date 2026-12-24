@@ -30,6 +30,15 @@ SUPPORTED_CONV_OP = (
     nn.Conv1d, nn.Conv2d, nn.Conv3d, nn.ConvTranspose1d, nn.ConvTranspose2d, nn.ConvTranspose3d)
 
 
+def is_supported_gpxq_op(module: nn.Module) -> bool:
+    # Transposed convolutions are temporarily unsupported (Xilinx/brevitas#1479).
+    return isinstance(module, (nn.Linear, *SUPPORTED_CONV_OP)) and not is_conv_transposed(module)
+
+
+def is_weight_quant_enabled(module: nn.Module) -> bool:
+    return is_quant_module(module) and module.weight_quant.is_quant_enabled
+
+
 def process_layer_input(
         layer: nn.Module,
         inp,
@@ -173,19 +182,9 @@ class gpxq_mode(layerwise_hook_mode):
         self.return_forward_output = return_forward_output
 
     def _is_module_supported(self, module):
-        if is_quant_module(module):
-            is_quant_enabled = module.weight_quant.is_quant_enabled
-        else:
-            is_quant_enabled = False
-        if isinstance(module, (nn.Linear, *SUPPORTED_CONV_OP)):
-            # ConvTranspose is temporarily unsupported in GPxQ
-            # See https://github.com/Xilinx/brevitas/issues/1479
-            if is_conv_transposed(module):
-                warnings.warn("ConvTranspose is temporarily unsupported for GPxQ, skipping.")
-                return False
-            return is_quant_enabled
-        else:
-            return False
+        if is_conv_transposed(module):
+            warnings.warn("ConvTranspose is temporarily unsupported for GPxQ, skipping.")
+        return is_supported_gpxq_op(module) and is_weight_quant_enabled(module)
 
 
 class GPxQ(ABC):

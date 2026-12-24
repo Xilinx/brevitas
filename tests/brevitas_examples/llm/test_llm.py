@@ -8,6 +8,7 @@ import os
 import platform
 import shutil
 import tempfile
+from types import SimpleNamespace
 from typing import Callable
 from typing import Dict
 from typing import List
@@ -30,6 +31,9 @@ from brevitas import config
 from brevitas import torch_version
 from brevitas.graph.equalize import _compute_rotations
 from brevitas.graph.equalize import Region
+from brevitas.graph.qronos import Qronos
+import brevitas.nn as qnn
+from brevitas.quant.scaled_int import Int8ActPerTensorFloat
 from brevitas.utils.parametrization_utils import extract_trainable_rotation_matrices
 from brevitas.utils.python_utils import Registry
 from brevitas_examples.common.accelerate_utils.accelerate import remove_hooks
@@ -37,6 +41,7 @@ from brevitas_examples.common.generative.quantizers import BaseQuantizer
 from brevitas_examples.common.generative.quantizers import QUANTIZERS_REGISTRY
 from brevitas_examples.llm.llm_args import create_args_parser
 from brevitas_examples.llm.llm_args import dynamo_required
+from brevitas_examples.llm.llm_quant.gpxq import apply_qronos
 from brevitas_examples.llm.llm_quant.ln_affine_merge import rmsnorm_patch
 from brevitas_examples.llm.llm_quant.parse_utils import parse_custom_trainer
 from brevitas_examples.llm.llm_quant.rotation_optimization import parse_rotation_optimization_args
@@ -823,3 +828,52 @@ def test_remove_hooks_restores_class_forward():
     assert 'forward' not in model.__dict__
     assert 'forward' not in model[0].__dict__
     assert model[1].forward is custom_forward
+
+
+@pytest.mark.llm
+@pytest.mark.parametrize('block_name', ['blocks', None], ids=['block', 'full'])
+def test_qronos_automatically_updates_both_weight_types(monkeypatch, block_name):
+
+    class Model(nn.Module):
+
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(use_cache=True)
+            self.blocks = nn.ModuleList([
+                nn.Sequential(
+                    qnn.QuantLinear(
+                        1,
+                        1,
+                        bias=False,
+                        weight_quant=None,
+                        input_quant=Int8ActPerTensorFloat,
+                        input_bit_width=2),
+                    qnn.QuantLinear(1, 1, bias=False, weight_bit_width=2))])
+
+        def forward(self, x):
+            return self.blocks[0](x)
+
+    model = Model().eval()
+    float_layer, quant_layer = model.blocks[0]
+    data = torch.tensor([[-2.], [-0.8], [0.], [0.5], [1.3], [2.3]])
+    alpha = 0.01
+    with torch.no_grad():
+        float_layer.weight.fill_(1.)
+        quant_layer.weight.fill_(1.)
+        model(data)  # Initialize quantizer scales.
+        quant_input = float_layer.input_quant(data)
+    H, G = quant_input.square().mean(), (quant_input * data).mean()
+    expected = (G + alpha * H) / ((1. + alpha) * H)
+
+    rounded = set()
+    get_quant_weights = Qronos.get_quant_weights
+
+    def record_rounding(optimizer, *args, **kwargs):
+        rounded.add(optimizer.layer)
+        return get_quant_weights(optimizer, *args, **kwargs)
+
+    monkeypatch.setattr(Qronos, 'get_quant_weights', record_rounding)
+    apply_qronos(model, [{'x': data}], block_name=block_name, alpha=alpha)
+
+    torch.testing.assert_close(float_layer.weight.squeeze(), expected)
+    assert rounded == {quant_layer}
