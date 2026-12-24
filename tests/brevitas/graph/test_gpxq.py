@@ -16,10 +16,13 @@ from brevitas.graph.gpfq import gpfq_mode
 from brevitas.graph.gptq import gptq_mode
 from brevitas.graph.gpxq import gpxq_mode
 from brevitas.graph.gpxq import SUPPORTED_CONV_OP
+from brevitas.graph.layerwise_hook import LayerHandler
 from brevitas.graph.magr import magr_mode
 from brevitas.graph.qronos import Qronos
 import brevitas.nn as qnn
+from brevitas.quant.scaled_int import Int8ActPerTensorFloat
 from brevitas.quant.scaled_int import Int8WeightPerTensorFloat
+from brevitas.utils.torch_utils import StopFwdException
 from brevitas_examples.common.axe import a2gpfq_mode
 from brevitas_examples.common.axe import a2gptq_mode
 from brevitas_examples.common.axe import AXEMixin
@@ -294,6 +297,60 @@ class TestQronosUpdateBatch:
                         with disable_quantization_cm:
                             algo.model(data)
                         torch.testing.assert_close(data, data_before)
+
+
+@torch.no_grad()
+def test_float_qronos_matches_projection_without_changing_bias():
+    layer = nn.Linear(1, 1, dtype=torch.bfloat16)
+    layer.weight.fill_(1.)
+    layer.bias.fill_(0.5)
+    quant_input = torch.tensor([[1.], [2.], [3.]])
+    float_input = torch.tensor([[2.], [3.], [5.]])
+    algo = Qronos(layer, 'target', False, 1, True, alpha=0.01)
+    for xq, xf in zip(quant_input.split(2), float_input.split(2), strict=True):
+        for inputs in (xq, xf):
+            with pytest.raises(StopFwdException):
+                algo.update_batch(layer, (inputs,), LayerHandler())
+    algo.single_layer_update()
+
+    H, G = quant_input.square().mean(), (quant_input * float_input).mean()
+    expected_weight = ((G + 0.01 * H) / (H + 0.01 * H)).to(torch.bfloat16)
+    torch.testing.assert_close(layer.weight.squeeze(), expected_weight, rtol=0, atol=0)
+    torch.testing.assert_close(layer.bias.squeeze(), layer.bias.new_tensor(0.5), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    'conv_type, local_quant', [(nn.Conv1d, False), (nn.Conv2d, False), (qnn.QuantConv3d, True)])
+@torch.no_grad()
+def test_qronos_corrects_float_convolutions(conv_type, local_quant):
+    quant_args = dict(weight_quant=None, input_quant=Int8ActPerTensorFloat, input_bit_width=2)
+    conv = conv_type(
+        4, 4, kernel_size=2, groups=2, padding=1, bias=False, **(quant_args if local_quant else {}))
+    ndim = len(conv.kernel_size)
+    if ndim == 2:
+        conv = conv.to(memory_format=torch.channels_last)
+    quant = qnn.QuantIdentity(act_quant=Int8ActPerTensorFloat, bit_width=2)
+    model = (nn.Sequential(conv) if local_quant else nn.Sequential(quant, conv)).eval()
+    shape = (2, 4, *((4,) * ndim))
+    data = torch.linspace(-2., 3., math.prod(shape)).reshape(shape)
+    conv.weight.fill_(0.25)
+    before = model(data)
+
+    algo = Qronos(conv, 'target', False, 1, True, alpha=0.01)
+    quant_input = data if local_quant else quant(data)
+    with pytest.raises(StopFwdException):
+        algo.update_batch(conv, (quant_input,), LayerHandler())
+    with quantization_status_manager(model=model, disable_act_quant=True):
+        reference = model(data)
+        with pytest.raises(StopFwdException):
+            algo.update_batch(conv, (data,), LayerHandler())
+    algo.single_layer_update()
+
+    before_error = (before - reference).square().reshape(len(data), conv.groups, -1).sum((0, 2))
+    after_error = (model(data) - reference).square().reshape(len(data), conv.groups, -1).sum((0, 2))
+    assert (after_error < before_error).all()
+    if ndim == 2:
+        assert conv.weight.is_contiguous(memory_format=torch.channels_last)
 
 
 @pytest.mark.parametrize("act_order", [True, False])

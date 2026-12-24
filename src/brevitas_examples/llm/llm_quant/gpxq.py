@@ -28,6 +28,7 @@ from brevitas.graph.piso import PiSOMixin
 from brevitas.graph.piso import ScaleOptimizer
 from brevitas.graph.piso import ScaleOptimizerGroupInterleaved
 from brevitas.graph.qronos import Qronos
+from brevitas.graph.qronos import qronos_mode
 from brevitas.utils.python_utils import recurse_getattr
 from brevitas.utils.torch_utils import StopFwdException
 from brevitas_examples.common.axe import a2gpfq_mode
@@ -297,7 +298,8 @@ def _apply_gpfq_or_qronos(
         max_accumulator_bit_width=None,
         max_accumulator_tile_size=None,
         device='cpu',
-        dtype=torch.float32):
+        dtype=torch.float32,
+        context_manager_func=gpfq_mode):
     """
     This wraps gpfq_mode, which can be used for any layerwise PTQ algorithm that
     optimizes the mismatched objective function || XW - \tilde{X}Q ||, where
@@ -313,7 +315,6 @@ def _apply_gpfq_or_qronos(
         'algorithm_impl': algorithm_impl,
         'device': device,
         'dtype': dtype}
-    context_manager_func = gpfq_mode
     if max_accumulator_bit_width is not None:
         context_manager_func = a2gpfq_mode
         context_manager_kwargs.update(
@@ -390,6 +391,12 @@ def apply_qronos(
         GroupAwarePermQronos,
         scale_optimizer,
         block_sum_act_order)
+
+    def make_optimizer(layer, **kwargs):
+        # Only quantized weights use group ordering or interleaved scale optimization.
+        optimizer = Qronos if Qronos.is_projection_target(layer) else qronos_class
+        return optimizer(layer=layer, alpha=alpha, **kwargs)
+
     # Use paired quantized and float passes to correct errors from previous layers.
     _apply_gpfq_or_qronos(
         model,
@@ -397,9 +404,10 @@ def apply_qronos(
         act_order=act_order,
         block_name=block_name,
         group_of_parallel_layers=group_of_parallel_layers,
-        algorithm_impl=partial(qronos_class, alpha=alpha),
+        algorithm_impl=make_optimizer,
         device=buffer_device,
-        dtype=buffer_dtype)
+        dtype=buffer_dtype,
+        context_manager_func=qronos_mode)
 
 
 @torch.no_grad()

@@ -10,6 +10,13 @@ pip install -e .[export,llm]
 
 ## Run
 
+`--qronos` uses the usual weight-quantizing update for quantized layers and compensates for
+activation error on float-weight linear and convolutional layers without quantizing their weights
+or changing their biases. Transposed convolutions remain unsupported.
+The standard Qronos replay is used: float forwards see any earlier updates to plain float layers.
+Qronos does not jointly fit tied weights; without a block scope, updating a tied output head can
+also change its input embedding.
+
 Set the env variable `BREVITAS_JIT=1` to speed up the quantization process. Currently unsupported whenever export is also toggled or with MSE based scales/zero-points.
 
 When using `--optimize-rotations`, the rotation training procedure relies on the Trainer class (https://huggingface.co/docs/transformers/en/main_classes/trainer). Therefore, training can be further configured by passing arguments accepted by the dataclass TrainingArguments (https://huggingface.co/docs/transformers/en/main_classes/trainer#transformers.TrainingArguments), e.g. `--learning_rate`, `--weight_decay`, `per_device_train_batch_size`.
