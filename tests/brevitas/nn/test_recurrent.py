@@ -10,6 +10,7 @@ import torch
 
 from brevitas.nn import QuantLSTM
 from brevitas.nn import QuantRNN
+from brevitas.quant_tensor import _unpack_quant_tensor
 from brevitas.quant_tensor import QuantTensor
 from tests.brevitas.hyp_helper import float_tensor_random_size_st
 
@@ -320,3 +321,95 @@ class TestRecurrent:
                 assert all([isinstance(el, QuantTensor) for el in c])
             else:
                 assert all([isinstance(el, torch.Tensor) for el in c])
+
+
+def _float_and_quant_layers(quant_cls, num_layers, bidirectional, batch_first):
+    float_cls = torch.nn.LSTM if quant_cls is QuantLSTM else torch.nn.RNN
+    args = {
+        'input_size': 5,
+        'hidden_size': 7,
+        'num_layers': num_layers,
+        'bidirectional': bidirectional,
+        'batch_first': batch_first}
+    disabled = {'weight_quant': None, 'bias_quant': None, 'io_quant': None, 'gate_acc_quant': None}
+    if quant_cls is QuantLSTM:
+        disabled.update(sigmoid_quant=None, tanh_quant=None, cell_state_quant=None)
+    float_layer = float_cls(**args)
+    quant_layer = quant_cls(**args, **disabled)
+    quant_layer.load_state_dict(float_layer.state_dict())
+    return float_layer.eval(), quant_layer.eval()
+
+
+@pytest.mark.parametrize('batch_first', [True, False])
+@pytest.mark.parametrize('bidirectional', [True, False])
+@pytest.mark.parametrize('num_layers', [1, 2, 3])
+@pytest.mark.parametrize('quant_cls', [QuantRNN, QuantLSTM])
+def test_initial_state_matches_float(quant_cls, num_layers, bidirectional, batch_first):
+    float_layer, quant_layer = _float_and_quant_layers(
+        quant_cls, num_layers, bidirectional, batch_first)
+    batch_size, seq_len = 3, 4
+    inp = torch.randn((batch_size, seq_len, 5) if batch_first else (seq_len, batch_size, 5))
+    state_shape = (num_layers * (2 if bidirectional else 1), batch_size, 7)
+    hx = torch.randn(state_shape)
+    if quant_cls is QuantRNN:
+        expected_out, expected_hx = float_layer(inp, hx)
+        out, out_hx = quant_layer(inp, hx)
+        assert torch.allclose(out_hx, expected_hx, atol=1e-5)
+    else:
+        cx = torch.randn(state_shape)
+        expected_out, (expected_hx, expected_cx) = float_layer(inp, (hx, cx))
+        for args in ((hx, cx), ((hx, cx),)):
+            out, (out_hx, out_cx) = quant_layer(inp, *args)
+            assert out_hx.shape == expected_hx.shape
+            assert torch.allclose(out_hx, expected_hx, atol=1e-5)
+            assert torch.allclose(out_cx, expected_cx, atol=1e-5)
+    assert torch.allclose(out, expected_out, atol=1e-5)
+
+
+@pytest.mark.parametrize('return_quant_tensor', [True, False])
+@pytest.mark.parametrize('num_layers', [1, 2, 3])
+@pytest.mark.parametrize('quant_cls', [QuantRNN, QuantLSTM])
+def test_returned_state_resumes_sequence(quant_cls, num_layers, return_quant_tensor):
+    layer = quant_cls(5, 7, num_layers=num_layers, return_quant_tensor=return_quant_tensor)
+    inp = torch.randn(8, 3, 5)
+    layer.train()
+    layer(inp)
+    layer.eval()
+    expected_out, _ = layer(inp)
+    first_out, state = layer(inp[:4])
+    second_out, _ = layer(inp[4:], state)
+    out = torch.cat([_unpack_quant_tensor(first_out), _unpack_quant_tensor(second_out)], dim=0)
+    assert torch.allclose(out, _unpack_quant_tensor(expected_out), atol=1e-5)
+
+
+@pytest.mark.parametrize('return_quant_tensor', [True, False])
+@pytest.mark.parametrize('shared_cell_state_quant', [True, False])
+@pytest.mark.parametrize('bidirectional', [True, False])
+@pytest.mark.parametrize('num_layers', [1, 2])
+def test_lstm_accepts_list_of_cell_states(
+        num_layers, bidirectional, shared_cell_state_quant, return_quant_tensor):
+    layer = QuantLSTM(
+        5,
+        7,
+        num_layers=num_layers,
+        bidirectional=bidirectional,
+        cat_output_cell_states=False,
+        shared_cell_state_quant=shared_cell_state_quant,
+        return_quant_tensor=return_quant_tensor)
+    inp = torch.randn(4, 3, 5)
+    layer.train()
+    layer(inp)
+    layer.eval()
+    _, (hx, cx) = layer(inp)
+    assert isinstance(cx, list)
+    out, _ = layer(inp, (hx, cx))
+    expected_out, _ = layer(inp, hx, torch.cat([_unpack_quant_tensor(c) for c in cx], dim=0))
+    assert out.shape == (4, 3, 14 if bidirectional else 7)
+    assert torch.allclose(_unpack_quant_tensor(out), _unpack_quant_tensor(expected_out), atol=1e-5)
+
+
+def test_lstm_state_passed_twice():
+    layer = QuantLSTM(5, 7)
+    state = torch.zeros(1, 3, 7)
+    with pytest.raises(RuntimeError):
+        layer(torch.randn(4, 3, 5), (state, state), state)

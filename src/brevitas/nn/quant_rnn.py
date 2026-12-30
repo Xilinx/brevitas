@@ -843,7 +843,7 @@ class QuantRecurrentStackBase(nn.Module):
         for l, layer in enumerate(self.layers):
             dir_outputs, dir_states = [], []
             for d, direction in enumerate(layer):
-                layer_state = hx[2 * l + d] if hx is not None else hx
+                layer_state = hx[self.num_directions * l + d] if hx is not None else hx
                 out, out_state = direction(inp, layer_state)
                 dir_outputs += [out]
                 dir_states += [out_state]
@@ -977,12 +977,22 @@ class QuantLSTM(QuantRecurrentStackBase):
         self.cat_output_cell_states = cat_output_cell_states
 
     def forward(self, inp, hx=None, cx=None):
+        # Accept the initial states as a (hx, cx) tuple too, like nn.LSTM. It is also the format of
+        # the returned states.
+        if isinstance(hx, tuple):
+            if cx is not None:
+                raise RuntimeError("cx has to be None when hx is a (hx, cx) tuple.")
+            hx, cx = hx
+        # With cat_output_cell_states=False the returned cell states are a list of tensors, each with
+        # an extra first dimension of size 1
+        if isinstance(cx, list):
+            cx = [c[0] for c in cx]
         output_hidden_states, output_cell_states = [], []
         for l, layer in enumerate(self.layers):
             dir_outputs, dir_hidden_states, dir_cell_states = [], [], []
             for d, direction in enumerate(layer):
-                layer_hidden_state = hx[2 * l + d] if hx is not None else hx
-                layer_cell_state = cx[2 * l + d] if cx is not None else cx
+                layer_hidden_state = hx[self.num_directions * l + d] if hx is not None else hx
+                layer_cell_state = cx[self.num_directions * l + d] if cx is not None else cx
                 out, out_hidden_state, out_cell_state = direction(inp, layer_hidden_state, layer_cell_state)
                 dir_outputs += [out]
                 dir_hidden_states += [out_hidden_state]
